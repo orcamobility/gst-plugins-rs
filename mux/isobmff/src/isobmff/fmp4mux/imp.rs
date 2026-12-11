@@ -1859,7 +1859,7 @@ impl FMP4Mux {
                             gop.start_pts,
                             gop.end_pts,
                         );
-                        if gop.start_pts > chunk_end_pts {
+                        if gop.earliest_pts > chunk_end_pts {
                             gst::debug!(
                                 CAT,
                                 obj = stream.sinkpad,
@@ -2445,14 +2445,15 @@ impl FMP4Mux {
 
                             gop.start_pts = gop.buffers[0].pts;
                             gop.start_dts = gop.buffers[0].dts;
-                            gop.earliest_pts_position = gop.buffers[0].pts_position;
-                            gop.earliest_pts = gop.buffers[0].pts;
+                            let earliest = gop.buffers.iter().min_by_key(|b| b.pts).unwrap();
+                            gop.earliest_pts = earliest.pts;
+                            gop.earliest_pts_position = earliest.pts_position;
 
                             gst::trace!(
                                 CAT,
                                 obj = stream.sinkpad,
                                 "Splitting GOP and keeping PTS {}",
-                                gop.buffers[0].pts,
+                                gop.earliest_pts,
                             );
 
                             let queue_gop = Gop {
@@ -2460,7 +2461,7 @@ impl FMP4Mux {
                                 start_dts,
                                 earliest_pts,
                                 final_earliest_pts: true,
-                                end_pts: gop.start_pts,
+                                end_pts: gop.earliest_pts,
                                 final_end_pts: true,
                                 end_dts: gop.start_dts,
                                 earliest_pts_position,
@@ -2515,7 +2516,7 @@ impl FMP4Mux {
                     if popped_end_pts >= fragment_end_pts && !stream.delta_frames.intra_only() {
                         break;
                     }
-                } else if gop.start_pts >= dequeue_end_pts
+                } else if gop.earliest_pts >= dequeue_end_pts
                     || (!gop.final_earliest_pts && !stream.is_eos() && !need_new_header)
                 {
                     gst::trace!(CAT, obj = stream.sinkpad, "GOP starts after chunk end",);
@@ -2532,10 +2533,11 @@ impl FMP4Mux {
                     let mut split_index = None;
 
                     for (idx, buffer) in gop.buffers.iter().enumerate() {
-                        if buffer.pts >= dequeue_end_pts {
+                        if buffer.pts < dequeue_end_pts {
+                            split_index = Some(idx);
+                        } else if split_index.is_some() {
                             break;
                         }
-                        split_index = Some(idx);
                     }
                     let split_index = match split_index {
                         Some(split_index) => split_index,
@@ -2573,14 +2575,15 @@ impl FMP4Mux {
 
                     gop.start_pts = gop.buffers[0].pts;
                     gop.start_dts = gop.buffers[0].dts;
-                    gop.earliest_pts_position = gop.buffers[0].pts_position;
-                    gop.earliest_pts = gop.buffers[0].pts;
+                    let earliest = gop.buffers.iter().min_by_key(|b| b.pts).unwrap();
+                    gop.earliest_pts = earliest.pts;
+                    gop.earliest_pts_position = earliest.pts_position;
 
                     gst::trace!(
                         CAT,
                         obj = stream.sinkpad,
                         "Splitting GOP and keeping PTS {}",
-                        gop.buffers[0].pts,
+                        gop.earliest_pts,
                     );
 
                     let queue_gop = Gop {
@@ -2588,7 +2591,7 @@ impl FMP4Mux {
                         start_dts,
                         earliest_pts,
                         final_earliest_pts: true,
-                        end_pts: gop.start_pts,
+                        end_pts: gop.earliest_pts,
                         final_end_pts: true,
                         end_dts: gop.start_dts,
                         earliest_pts_position,
