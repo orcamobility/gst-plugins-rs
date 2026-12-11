@@ -6085,3 +6085,767 @@ fn test_chunked_stretched_gop_starts_next_fragment_on_keyframe() {
         ]
     );
 }
+
+fn h264_test_caps(fps_num: i32) -> gst::Caps {
+    gst::Caps::builder("video/x-h264")
+        .field("width", 320i32)
+        .field("height", 240i32)
+        .field("framerate", gst::Fraction::new(fps_num, 1))
+        .field("stream-format", "avc")
+        .field("alignment", "au")
+        .field("codec_data", gst::Buffer::with_size(1).unwrap())
+        .build()
+}
+
+fn aac_test_caps(channels: i32) -> gst::Caps {
+    let codec_data: [u8; 5] = if channels == 1 {
+        [0x11, 0x88, 0x56, 0xe5, 0x00]
+    } else {
+        [0x11, 0x90, 0x56, 0xe5, 0x00]
+    };
+    gst::Caps::builder("audio/mpeg")
+        .field("mpegversion", 4i32)
+        .field("stream-format", "raw")
+        .field("base-profile", "lc")
+        .field("profile", "lc")
+        .field("level", "2")
+        .field("rate", 48_000i32)
+        .field("channels", channels)
+        .field("codec_data", gst::Buffer::from_slice(codec_data))
+        .build()
+}
+
+fn push_interleaved(
+    h_vid: &mut gst_check::Harness,
+    vid_bufs: Vec<(gst::ClockTime, gst::Buffer)>,
+    h_aud: &mut gst_check::Harness,
+    aud_bufs: Vec<(gst::ClockTime, gst::Buffer)>,
+    _video_eos_early: bool,
+) {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for (_, b) in vid_bufs {
+                assert_eq!(h_vid.push(b), Ok(gst::FlowSuccess::Ok));
+            }
+            h_vid.push_event(gst::event::Eos::new());
+        });
+        s.spawn(|| {
+            for (_, b) in aud_bufs {
+                assert_eq!(h_aud.push(b), Ok(gst::FlowSuccess::Ok));
+            }
+            h_aud.push_event(gst::event::Eos::new());
+        });
+    });
+}
+
+/// Tag video samples with `0x5600_0000 | id` and audio samples with `0x4100_0000 | id`
+/// so multi-stream output buffers can be unambiguously matched back to their input IDs.
+const VIDEO_TAG: u32 = 0x5600_0000;
+const AUDIO_TAG: u32 = 0x4100_0000;
+
+fn make_tagged_video_buf(
+    id: u32,
+    pts: gst::ClockTime,
+    dts: Option<gst::ClockTime>,
+    dur: Option<gst::ClockTime>,
+    is_kf: bool,
+) -> gst::Buffer {
+    let mut buf = gst::Buffer::from_mut_slice((VIDEO_TAG | id).to_be_bytes());
+    {
+        let b = buf.get_mut().unwrap();
+        b.set_pts(pts);
+        if let Some(dts) = dts {
+            b.set_dts(dts);
+        }
+        if let Some(dur) = dur {
+            b.set_duration(dur);
+        }
+        if !is_kf {
+            b.set_flags(gst::BufferFlags::DELTA_UNIT);
+        }
+    }
+    buf
+}
+
+fn make_tagged_audio_buf(id: u32, pts: gst::ClockTime, dur: gst::ClockTime) -> gst::Buffer {
+    let mut buf = gst::Buffer::from_mut_slice((AUDIO_TAG | id).to_be_bytes());
+    {
+        let b = buf.get_mut().unwrap();
+        b.set_pts(pts);
+        b.set_dts(pts);
+        b.set_duration(dur);
+    }
+    buf
+}
+
+#[derive(Debug)]
+struct ChunkedRunResult {
+    /// For each fragment: (fragment_start_pts_rel, sequence_number, first_video_sample_id)
+    fragments: Vec<(gst::ClockTime, u64, Option<u32>)>,
+    /// All video sample IDs emitted in order
+    video_ids: Vec<u32>,
+    /// All audio sample IDs emitted in order
+    audio_ids: Vec<u32>,
+}
+
+fn collect_chunked_output(h: &mut gst_check::Harness) -> ChunkedRunResult {
+    while let Ok(ev) = h.pull_event() {
+        if ev.type_() == gst::EventType::Eos {
+            break;
+        }
+    }
+
+    let init_header = h.pull().expect("expected init header");
+    assert_eq!(
+        init_header.flags(),
+        gst::BufferFlags::HEADER | gst::BufferFlags::DISCONT
+    );
+    let base_pts = init_header.pts().unwrap();
+
+    let mut fragments: Vec<(gst::ClockTime, u64, Option<u32>)> = Vec::new();
+    let mut video_ids = Vec::new();
+    let mut audio_ids = Vec::new();
+
+    while h.buffers_in_queue() > 0 {
+        let buf = h.pull().unwrap();
+        if buf.flags().contains(gst::BufferFlags::HEADER) {
+            if !buf.flags().contains(gst::BufferFlags::DELTA_UNIT)
+                && !buf.flags().contains(gst::BufferFlags::DISCONT)
+            {
+                fragments.push((
+                    buf.pts().unwrap().saturating_sub(base_pts),
+                    buf.offset(),
+                    None,
+                ));
+            }
+        } else {
+            let map = buf.map_readable().unwrap();
+            if map.len() == 4 {
+                let raw = u32::from_be_bytes(map.as_slice().try_into().unwrap());
+                if (raw & 0xFF00_0000) == VIDEO_TAG {
+                    let id = raw & 0x00FF_FFFF;
+                    video_ids.push(id);
+                    if let Some(frag) = fragments.last_mut()
+                        && frag.2.is_none()
+                    {
+                        frag.2 = Some(id);
+                    }
+                } else if (raw & 0xFF00_0000) == AUDIO_TAG {
+                    audio_ids.push(raw & 0x00FF_FFFF);
+                }
+            }
+        }
+    }
+
+    ChunkedRunResult {
+        fragments,
+        video_ids,
+        audio_ids,
+    }
+}
+
+#[test]
+fn test_chunked_overlapping_duration_long_gop_starts_fragment_on_keyframe() {
+    init();
+
+    // Production F1 repro: 2.1s GOP (~150ms frames), 100ms chunks, 2.0s fragments,
+    // testing 1ns, 10ms, and 70ms declared-duration overlap on the pre-keyframe delta.
+    for overlap_ns in [1u64, 10_000_000, 70_000_000] {
+        let mut h = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+        let mux = h.element().unwrap();
+        mux.set_property("fragment-duration", 2.seconds());
+        mux.set_property("chunk-duration", 100.mseconds());
+        h.set_src_caps(h264_test_caps(15));
+        h.play();
+
+        let frames: Vec<(u64, u64, bool)> = vec![
+            (0, 150_000_000, true),
+            (150, 150_000_000, false),
+            (300, 150_000_000, false),
+            (450, 150_000_000, false),
+            (600, 150_000_000, false),
+            (750, 150_000_000, false),
+            (900, 150_000_000, false),
+            (1050, 150_000_000, false),
+            (1200, 150_000_000, false),
+            (1350, 150_000_000, false),
+            (1500, 150_000_000, false),
+            (1650, 150_000_000, false),
+            (1800, 70_000_000, false),
+            (1870, 150_000_000, false),
+            (2020, 80_000_000 + overlap_ns, false),
+            (2100, 150_000_000, true),
+            (2250, 150_000_000, false),
+            (2400, 150_000_000, false),
+            (2550, 150_000_000, false),
+        ];
+
+        for (idx, &(pts_ms, dur_ns, is_kf)) in frames.iter().enumerate() {
+            let pts = pts_ms.mseconds();
+            let buf = make_tagged_video_buf(
+                idx as u32,
+                pts,
+                Some(pts),
+                Some(gst::ClockTime::from_nseconds(dur_ns)),
+                is_kf,
+            );
+            assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
+        }
+        h.push_event(gst::event::Eos::new());
+
+        let out = collect_chunked_output(&mut h);
+        assert_eq!(
+            out.video_ids,
+            (0..frames.len() as u32).collect::<Vec<_>>(),
+            "overlap_ns={overlap_ns}"
+        );
+        assert_eq!(
+            out.fragments,
+            vec![(0.mseconds(), 1, Some(0)), (2100.mseconds(), 2, Some(15))],
+            "overlap_ns={overlap_ns}"
+        );
+    }
+}
+
+#[test]
+fn test_chunked_late_video_with_aac_preserves_keyframe_fragment_start() {
+    init();
+
+    // Codex Astra §1.2: AAC starts at 90ms and drives fragments; video's first GOP starts at
+    // K2100 (> fragment_end 2090ms). AAC closes fragment 1 without eating K2100 into fragment 1.
+    let mut h_vid = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h_vid.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+
+    let mut h_aud = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+    h_vid.set_src_caps(h264_test_caps(7));
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.play();
+    h_aud.play();
+
+    let vid_bufs: Vec<_> = [2100u64, 2250, 2400, 2550]
+        .iter()
+        .enumerate()
+        .map(|(i, pts_ms)| {
+            let pts = pts_ms.mseconds();
+            (
+                pts,
+                make_tagged_video_buf(i as u32, pts, Some(pts), Some(150.mseconds()), i == 0),
+            )
+        })
+        .collect();
+    let aud_bufs: Vec<_> = (0u64..125)
+        .map(|k| {
+            let pts =
+                90.mseconds() + gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+            let next = 90.mseconds()
+                + gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+            (pts, make_tagged_audio_buf(k as u32, pts, next - pts))
+        })
+        .collect();
+
+    push_interleaved(&mut h_vid, vid_bufs, &mut h_aud, aud_bufs, false);
+
+    let out = collect_chunked_output(&mut h_vid);
+    assert_eq!(out.video_ids, vec![0, 1, 2, 3]);
+    assert_eq!(out.audio_ids.len(), 125);
+    // Every fragment that contains video must start on keyframe id 0
+    for (pts, seq, first_vid) in &out.fragments {
+        if let Some(vid_id) = first_vid {
+            assert_eq!(
+                *vid_id, 0,
+                "fragment seq={seq} at {pts} started on non-keyframe video id={vid_id}: {:?}",
+                out.fragments
+            );
+        }
+    }
+}
+
+#[test]
+fn test_chunked_audio_requested_before_video_starts_fragments_on_keyframes() {
+    init();
+
+    // Audio pad requested as sink_0 before video pad sink_1 (video is still sorted first internally).
+    let mut h_aud = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h_aud.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+
+    let mut h_vid = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.set_src_caps(h264_test_caps(7));
+    h_aud.play();
+    h_vid.play();
+
+    let mut keyframe_ids = std::collections::HashSet::new();
+    let vid_bufs: Vec<_> = (0u32..45)
+        .map(|i| {
+            let is_kf = i % 14 == 0; // 2.1s GOP at 150ms/frame
+            if is_kf {
+                keyframe_ids.insert(i);
+            }
+            let pts = (i as u64 * 150).mseconds();
+            (
+                pts,
+                make_tagged_video_buf(i, pts, Some(pts), Some(150.mseconds()), is_kf),
+            )
+        })
+        .collect();
+    let aud_bufs: Vec<_> = (0u64..320)
+        .map(|k| {
+            let pts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+            let next = gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+            (pts, make_tagged_audio_buf(k as u32, pts, next - pts))
+        })
+        .collect();
+
+    push_interleaved(&mut h_vid, vid_bufs, &mut h_aud, aud_bufs, false);
+
+    let out = collect_chunked_output(&mut h_aud);
+    assert_eq!(out.video_ids, (0..45u32).collect::<Vec<_>>());
+    for (pts, seq, first_vid) in &out.fragments {
+        if let Some(vid_id) = first_vid {
+            assert!(
+                keyframe_ids.contains(vid_id),
+                "fragment seq={seq} at {pts} started on non-keyframe video id={vid_id}: {:?}",
+                out.fragments
+            );
+        }
+    }
+}
+
+#[test]
+fn test_chunked_partial_eos_video_before_audio_starts_fragments_on_keyframes() {
+    init();
+
+    // Clip streaming F3: video finishes & sends EOS before audio while still having queued GOPs.
+    let mut h_vid = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h_vid.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+
+    let mut h_aud = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+    h_vid.set_src_caps(h264_test_caps(7));
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.play();
+    h_aud.play();
+
+    let mut keyframe_ids = std::collections::HashSet::new();
+    let vid_bufs: Vec<_> = (0u32..32)
+        .map(|i| {
+            let is_kf = i % 14 == 0; // keyframes at 0, 2100, 4200ms
+            if is_kf {
+                keyframe_ids.insert(i);
+            }
+            let pts = (i as u64 * 150).mseconds();
+            (
+                pts,
+                make_tagged_video_buf(i, pts, Some(pts), Some(150.mseconds()), is_kf),
+            )
+        })
+        .collect();
+    let aud_bufs: Vec<_> = (0u64..280)
+        .map(|k| {
+            let pts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+            let next = gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+            (pts, make_tagged_audio_buf(k as u32, pts, next - pts))
+        })
+        .collect();
+
+    push_interleaved(&mut h_vid, vid_bufs, &mut h_aud, aud_bufs, true);
+
+    let out = collect_chunked_output(&mut h_vid);
+    assert_eq!(out.video_ids, (0..32u32).collect::<Vec<_>>());
+    for (pts, seq, first_vid) in &out.fragments {
+        if let Some(vid_id) = first_vid {
+            assert!(
+                keyframe_ids.contains(vid_id),
+                "fragment seq={seq} at {pts} started on non-keyframe video id={vid_id}: {:?}",
+                out.fragments
+            );
+        }
+    }
+}
+
+#[test]
+fn test_chunked_reordered_bframes_start_and_split_no_stall() {
+    init();
+
+    // Codex Astra §2.1 & §2.7: first keyframe has PTS=120ms > chunk_duration=100ms while
+    // reordered B-frames have PTS=0,40,80ms. Must not stall, must preserve all frames, and
+    // fragments must start on keyframes.
+    let mut h = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+    h.set_src_caps(h264_test_caps(25));
+    h.play();
+
+    // Closed GOPs of 52 frames (2.08s) with 3-B-frame pyramid, decode order:
+    // I(120), B(0), B(40), B(80), P(280), B(160), B(200), B(240), ...
+    let mut keyframe_ids = std::collections::HashSet::new();
+    let mut id = 0u32;
+    let mut dts_ms = 0u64;
+    for gop in 0u64..2 {
+        let gop_base = gop * 2080;
+        for group in 0u64..13 {
+            let group_base = gop_base + group * 160;
+            let pts_order = [
+                (group_base + 120, group == 0),
+                (group_base, false),
+                (group_base + 40, false),
+                (group_base + 80, false),
+            ];
+            for (pts_ms, is_kf) in pts_order {
+                if is_kf {
+                    keyframe_ids.insert(id);
+                }
+                let buf = make_tagged_video_buf(
+                    id,
+                    pts_ms.mseconds(),
+                    Some(dts_ms.mseconds()),
+                    Some(40.mseconds()),
+                    is_kf,
+                );
+                assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
+                id += 1;
+                dts_ms += 40;
+            }
+        }
+    }
+    h.push_event(gst::event::Eos::new());
+
+    let out = collect_chunked_output(&mut h);
+    assert_eq!(out.video_ids, (0..id).collect::<Vec<_>>());
+    assert!(out.fragments.len() >= 2);
+    for (pts, seq, first_vid) in &out.fragments {
+        let vid_id = first_vid.expect("fragment should contain video");
+        assert!(
+            keyframe_ids.contains(&vid_id),
+            "fragment seq={seq} at {pts} started on non-keyframe video id={vid_id}: {:?}",
+            out.fragments
+        );
+    }
+}
+
+#[test]
+fn test_chunked_flush_restarts_cleanly() {
+    init();
+
+    // Codex Astra §2.3: flushing after output must clear earliest_pts so subsequent frames flow.
+    let mut h = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+    h.set_src_caps(h264_test_caps(10));
+    h.play();
+
+    for i in 0u32..5 {
+        let pts = (i as u64 * 100).mseconds();
+        assert_eq!(
+            h.push(make_tagged_video_buf(
+                i,
+                pts,
+                Some(pts),
+                Some(100.mseconds()),
+                i == 0
+            )),
+            Ok(gst::FlowSuccess::Ok)
+        );
+    }
+    // Wait for at least one pre-flush output buffer from the aggregator task thread
+    let _ = h.pull().unwrap();
+
+    h.push_event(gst::event::FlushStart::new());
+    h.push_event(gst::event::FlushStop::new(true));
+    // Discard any pre-flush buffers already queued on the harness sink pad before pushing new data
+    while h.buffers_in_queue() > 0 {
+        let _ = h.pull().unwrap();
+    }
+    let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+    h.push_event(gst::event::Segment::new(&segment));
+
+    for i in 0u32..6 {
+        let pts = (i as u64 * 100).mseconds();
+        assert_eq!(
+            h.push(make_tagged_video_buf(
+                100 + i,
+                pts,
+                Some(pts),
+                Some(100.mseconds()),
+                i == 0
+            )),
+            Ok(gst::FlowSuccess::Ok)
+        );
+    }
+    h.push_event(gst::event::Eos::new());
+
+    let mut post_flush_ids = Vec::new();
+    while let Ok(ev) = h.pull_event() {
+        if ev.type_() == gst::EventType::Eos {
+            break;
+        }
+    }
+    while h.buffers_in_queue() > 0 {
+        let buf = h.pull().unwrap();
+        if !buf.flags().contains(gst::BufferFlags::HEADER) {
+            let map = buf.map_readable().unwrap();
+            if map.len() == 4 {
+                let raw = u32::from_be_bytes(map.as_slice().try_into().unwrap());
+                if (raw & 0xFF00_0000) == VIDEO_TAG {
+                    post_flush_ids.push(raw & 0x00FF_FFFF);
+                }
+            }
+        }
+    }
+    assert_eq!(post_flush_ids, (100..106u32).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_chunked_audio_caps_change_mid_video_gop_no_video_drop() {
+    init();
+
+    // Opus F6 / Astra §2.4: audio caps change mid-video-GOP with header-update-mode=caps must not
+    // drop subsequent video delta frames in the same GOP.
+    let mut h_vid = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h_vid.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+    mux.set_property_from_str("header-update-mode", "caps");
+
+    let mut h_aud = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+    h_vid.set_src_caps(h264_test_caps(10));
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.play();
+    h_aud.play();
+
+    // Push video and audio on separate threads (matching GstAggregator's multi-pad model),
+    // changing audio caps from 1ch to 2ch at ~500ms (mid-video-GOP).
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0u32..15 {
+                let pts = (i as u64 * 100).mseconds();
+                assert_eq!(
+                    h_vid.push(make_tagged_video_buf(
+                        i,
+                        pts,
+                        Some(pts),
+                        Some(100.mseconds()),
+                        i == 0 || i == 10
+                    )),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_vid.push_event(gst::event::Eos::new());
+        });
+        s.spawn(|| {
+            for k in 0u64..70 {
+                if k == 24 {
+                    h_aud.set_src_caps(aac_test_caps(2));
+                }
+                let apts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+                let anext = gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+                assert_eq!(
+                    h_aud.push(make_tagged_audio_buf(k as u32, apts, anext - apts)),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_aud.push_event(gst::event::Eos::new());
+        });
+    });
+
+    let out = collect_chunked_output(&mut h_vid);
+    assert_eq!(
+        out.video_ids,
+        (0..15u32).collect::<Vec<_>>(),
+        "video delta frames should not be dropped after mid-GOP audio caps change"
+    );
+}
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, lo: u64, hi_inclusive: u64) -> u64 {
+        lo + (self.next_u64() % (hi_inclusive - lo + 1))
+    }
+}
+
+fn run_randomized_chunked_fuzz(num_cases: u64, base_seed: u64) {
+    init();
+
+    let fmp4mux_errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errors_clone = std::sync::Arc::clone(&fmp4mux_errors);
+    let _log_guard =
+        gst::log::add_log_function(move |cat, level, _file, _func, _line, obj, msg| {
+            if level == gst::DebugLevel::Error
+                && cat.name() == "fmp4mux"
+                && obj.is_some_and(|o| {
+                    let s = format!("{o:?}");
+                    s.contains("fuzz_mux_")
+                })
+                && let Some(text) = msg.get()
+            {
+                errors_clone.lock().unwrap().push(text.to_string());
+            }
+        });
+
+    for case in 0..num_cases {
+        let mut rng = SplitMix64(base_seed.wrapping_add(case.wrapping_mul(0x517cc1b727220a95)));
+        let chunk_dur_ms = [50u64, 100, 200, 300][rng.range(0, 3) as usize];
+        let frag_dur_ms = [1000u64, 2000, 3000][rng.range(0, 2) as usize];
+        let base_interval_ms = [33u64, 50, 66, 100, 150, 200, 350][rng.range(0, 6) as usize];
+        let gop_frames = rng.range(3, 35) as u32;
+        let num_gops = rng.range(2, 4) as u32;
+        let with_audio = rng.range(0, 1) == 1;
+        let audio_first = with_audio && rng.range(0, 1) == 1;
+        let video_eos_early = with_audio && rng.range(0, 1) == 1;
+        let dur_mode = rng.range(0, 3); // 0=exact, 1=overlap(+1..+80ms), 2=short(50%), 3=none
+        let jitter_max = rng.range(0, (base_interval_ms / 2).min(40));
+
+        let mux = gst::ElementFactory::make("isofmp4mux")
+            .name(format!("fuzz_mux_{case}"))
+            .build()
+            .unwrap();
+        mux.set_property("fragment-duration", frag_dur_ms.mseconds());
+        mux.set_property("chunk-duration", chunk_dur_ms.mseconds());
+        let mut h_primary = gst_check::Harness::with_element(&mux, Some("sink_0"), Some("src"));
+
+        let mut h_secondary = if with_audio {
+            Some(gst_check::Harness::with_element(&mux, Some("sink_1"), None))
+        } else {
+            None
+        };
+
+        if audio_first {
+            h_primary.set_src_caps(aac_test_caps(1));
+            h_secondary
+                .as_mut()
+                .unwrap()
+                .set_src_caps(h264_test_caps(15));
+        } else {
+            h_primary.set_src_caps(h264_test_caps(15));
+            if let Some(h_aud) = h_secondary.as_mut() {
+                h_aud.set_src_caps(aac_test_caps(1));
+            }
+        }
+        h_primary.play();
+        if let Some(h_sec) = h_secondary.as_mut() {
+            h_sec.play();
+        }
+
+        let total_frames = gop_frames * num_gops;
+        let mut pts_ms = rng.range(0, 50);
+        let mut video_pts = Vec::with_capacity(total_frames as usize);
+        let mut keyframe_ids = std::collections::HashSet::new();
+        for i in 0..total_frames {
+            if i % gop_frames == 0 {
+                keyframe_ids.insert(i);
+            }
+            video_pts.push(pts_ms);
+            let step =
+                base_interval_ms.saturating_sub(jitter_max).max(10) + rng.range(0, jitter_max * 2);
+            pts_ms += step;
+        }
+        let video_end_ms = pts_ms;
+
+        let vid_bufs: Vec<_> = video_pts
+            .iter()
+            .enumerate()
+            .map(|(i, &p_ms)| {
+                let next_ms = video_pts.get(i + 1).copied().unwrap_or(video_end_ms);
+                let actual = next_ms.saturating_sub(p_ms).max(1);
+                let dur = match dur_mode {
+                    0 => Some(actual.mseconds()),
+                    1 => Some((actual + rng.range(1, 80)).mseconds()),
+                    2 => Some((actual / 2).max(1).mseconds()),
+                    _ => None,
+                };
+                let p = p_ms.mseconds();
+                (
+                    p,
+                    make_tagged_video_buf(
+                        i as u32,
+                        p,
+                        Some(p),
+                        dur,
+                        keyframe_ids.contains(&(i as u32)),
+                    ),
+                )
+            })
+            .collect();
+
+        let audio_total_ms = video_end_ms + if video_eos_early { 1000 } else { 0 };
+        let audio_frames = ((audio_total_ms * 48) / 1024 + 2) as u64;
+        let aud_bufs: Vec<_> = if with_audio {
+            (0..audio_frames)
+                .map(|k| {
+                    let pts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+                    let next =
+                        gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+                    (pts, make_tagged_audio_buf(k as u32, pts, next - pts))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if audio_first {
+            let h_vid = h_secondary.as_mut().unwrap();
+            push_interleaved(h_vid, vid_bufs, &mut h_primary, aud_bufs, video_eos_early);
+        } else if let Some(h_aud) = h_secondary.as_mut() {
+            push_interleaved(&mut h_primary, vid_bufs, h_aud, aud_bufs, video_eos_early);
+        } else {
+            for (_, b) in vid_bufs {
+                assert_eq!(h_primary.push(b), Ok(gst::FlowSuccess::Ok));
+            }
+            h_primary.push_event(gst::event::Eos::new());
+        }
+
+        let out = collect_chunked_output(&mut h_primary);
+        assert_eq!(
+            out.video_ids,
+            (0..total_frames).collect::<Vec<_>>(),
+            "case={case} sample loss/dup (chunk={chunk_dur_ms} frag={frag_dur_ms} interval={base_interval_ms} gop={gop_frames} audio={with_audio} audio_first={audio_first} early_eos={video_eos_early} dur_mode={dur_mode})"
+        );
+        for (idx, (pts, seq, first_vid)) in out.fragments.iter().enumerate() {
+            assert_eq!(
+                *seq,
+                (idx as u64) + 1,
+                "case={case} non-monotonic seq at idx={idx}: {:?}",
+                out.fragments
+            );
+            if let Some(vid_id) = first_vid {
+                assert!(
+                    keyframe_ids.contains(vid_id),
+                    "case={case} fragment seq={seq} at {pts} started on NON-KEYFRAME video id={vid_id} (chunk={chunk_dur_ms} frag={frag_dur_ms} interval={base_interval_ms} gop={gop_frames} audio={with_audio} audio_first={audio_first} early_eos={video_eos_early} dur_mode={dur_mode}) fragments={:?}",
+                    out.fragments
+                );
+            }
+        }
+    }
+
+    let errors = fmp4mux_errors.lock().unwrap();
+    assert!(
+        errors.is_empty(),
+        "unexpected fmp4mux ERROR logs during fuzzing: {:?}",
+        &*errors
+    );
+}
+
+#[test]
+fn test_chunked_randomized_invariants_ci() {
+    run_randomized_chunked_fuzz(300, 0xC04A_0001);
+}
+
+#[test]
+#[ignore]
+fn test_chunked_randomized_invariants_soak_10k() {
+    run_randomized_chunked_fuzz(10_000, 0xC04A_BEEF);
+}
