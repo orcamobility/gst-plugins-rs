@@ -1297,8 +1297,13 @@ impl FMP4Mux {
                     dts.display(),
                 );
 
-                prev_gop.end_pts = std::cmp::max(prev_gop.end_pts, pts);
-                prev_gop.end_dts = std::cmp::max(prev_gop.end_dts, dts);
+                // Cap previous GOP end at the next GOP's start so an overlapping declared
+                // duration on the previous GOP's last frame does not extend past the keyframe.
+                prev_gop.end_pts = prev_gop
+                    .buffers
+                    .last()
+                    .map_or(pts, |b| std::cmp::max(b.pts, pts));
+                prev_gop.end_dts = dts.opt_max(prev_gop.buffers.last().and_then(|b| b.dts));
 
                 if !delta_frames.requires_dts() {
                     prev_gop.final_end_pts = true;
@@ -1371,18 +1376,22 @@ impl FMP4Mux {
                     gop.earliest_pts = pts;
                     gop.earliest_pts_position = pts_position;
 
-                    if let Some(prev_gop) = stream.queued_gops.get_mut(1)
-                        && prev_gop.end_pts < pts
-                    {
-                        gst::debug!(
-                            CAT,
-                            obj = stream.sinkpad,
-                            "Updating previous GOP starting PTS {} end time from {} to {}",
-                            pts,
-                            prev_gop.end_pts,
-                            pts
-                        );
-                        prev_gop.end_pts = pts;
+                    if let Some(prev_gop) = stream.queued_gops.get_mut(1) {
+                        let new_end_pts = prev_gop
+                            .buffers
+                            .last()
+                            .map_or(pts, |b| std::cmp::max(b.pts, pts));
+                        if prev_gop.end_pts != new_end_pts {
+                            gst::debug!(
+                                CAT,
+                                obj = stream.sinkpad,
+                                "Updating previous GOP starting PTS {} end time from {} to {}",
+                                pts,
+                                prev_gop.end_pts,
+                                new_end_pts
+                            );
+                            prev_gop.end_pts = new_end_pts;
+                        }
                     }
                 }
 
