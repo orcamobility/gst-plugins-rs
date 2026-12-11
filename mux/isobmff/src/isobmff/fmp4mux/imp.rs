@@ -707,7 +707,7 @@ impl FMP4Mux {
             .earliest_pts
             .is_none_or(|earliest_pts| earliest_pts > pts)
         {
-            stream.end_pts = Some(pts);
+            stream.earliest_pts = Some(pts);
         }
 
         if stream.end_pts.opt_lt(end_pts).unwrap_or(true) {
