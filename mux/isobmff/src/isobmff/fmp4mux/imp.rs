@@ -430,10 +430,22 @@ impl Stream {
         self.next_caps.is_some() || self.tag_changed
     }
 
+    /// Returns true only once the sinkpad is EOS and all pre-queued/pad buffers have been moved
+    /// into `queued_gops`. Checking `sinkpad.is_eos()` alone can finalize an open GOP prematurely
+    /// while trailing delta frames are still in `pre_queue` or on the pad.
+    fn is_eos(&self) -> bool {
+        self.sinkpad.is_eos() && self.pre_queue.is_empty() && !self.sinkpad.has_buffer()
+    }
+
     fn flush(&mut self) {
         self.queued_gops.clear();
         self.current_position = gst::ClockTime::MIN_SIGNED;
         self.fragment_filled = false;
+        self.chunk_filled = false;
+        self.late_gop = false;
+        self.pushed_incomplete_gop = false;
+        self.earliest_pts = None;
+        self.end_pts = None;
         self.pre_queue.clear();
         self.running_time_utc_time_mapping = None;
         self.pending_split_now.clear();
@@ -514,10 +526,13 @@ impl State {
         self.current_offset = 0;
         self.fragment_offsets.clear();
         self.pending_split_at_running_time_requests.clear();
+        self.earliest_pts = None;
         self.end_pts = None;
+        self.start_dts = None;
         self.fragment_start_pts = None;
         self.fragment_end_pts = None;
         self.chunk_start_pts = None;
+        self.timeout_delay = gst::ClockTime::ZERO;
     }
 
     fn stream_from_pad(&self, pad: &gst_base::AggregatorPad) -> Option<&Stream> {
@@ -707,7 +722,7 @@ impl FMP4Mux {
             .earliest_pts
             .is_none_or(|earliest_pts| earliest_pts > pts)
         {
-            stream.end_pts = Some(pts);
+            stream.earliest_pts = Some(pts);
         }
 
         if stream.end_pts.opt_lt(end_pts).unwrap_or(true) {
@@ -1079,7 +1094,7 @@ impl FMP4Mux {
             let pre_queued_buffer = match Self::peek_buffer(self, stream, fragment_duration) {
                 Ok(Some(buffer)) => buffer,
                 Ok(None) | Err(gst_base::AGGREGATOR_FLOW_NEED_DATA) => {
-                    if stream.sinkpad.is_eos() {
+                    if stream.is_eos() {
                         gst::trace!(CAT, obj = stream.sinkpad, "Stream is EOS");
                     } else {
                         all_have_data_or_eos = false;
@@ -1289,8 +1304,13 @@ impl FMP4Mux {
                     dts.display(),
                 );
 
-                prev_gop.end_pts = std::cmp::max(prev_gop.end_pts, pts);
-                prev_gop.end_dts = std::cmp::max(prev_gop.end_dts, dts);
+                // Cap previous GOP end at the next GOP's start so an overlapping declared
+                // duration on the previous GOP's last frame does not extend past the keyframe.
+                prev_gop.end_pts = prev_gop
+                    .buffers
+                    .last()
+                    .map_or(pts, |b| std::cmp::max(b.pts, pts));
+                prev_gop.end_dts = dts.opt_max(prev_gop.buffers.last().and_then(|b| b.dts));
 
                 if !delta_frames.requires_dts() {
                     prev_gop.final_end_pts = true;
@@ -1363,18 +1383,22 @@ impl FMP4Mux {
                     gop.earliest_pts = pts;
                     gop.earliest_pts_position = pts_position;
 
-                    if let Some(prev_gop) = stream.queued_gops.get_mut(1)
-                        && prev_gop.end_pts < pts
-                    {
-                        gst::debug!(
-                            CAT,
-                            obj = stream.sinkpad,
-                            "Updating previous GOP starting PTS {} end time from {} to {}",
-                            pts,
-                            prev_gop.end_pts,
-                            pts
-                        );
-                        prev_gop.end_pts = pts;
+                    if let Some(prev_gop) = stream.queued_gops.get_mut(1) {
+                        let new_end_pts = prev_gop
+                            .buffers
+                            .last()
+                            .map_or(pts, |b| std::cmp::max(b.pts, pts));
+                        if prev_gop.end_pts != new_end_pts {
+                            gst::debug!(
+                                CAT,
+                                obj = stream.sinkpad,
+                                "Updating previous GOP starting PTS {} end time from {} to {}",
+                                pts,
+                                prev_gop.end_pts,
+                                new_end_pts
+                            );
+                            prev_gop.end_pts = new_end_pts;
+                        }
                     }
                 }
 
@@ -1510,7 +1534,7 @@ impl FMP4Mux {
 
                                 // Need to know the earliest PTS of this GOP to be able to split off a
                                 // chunk
-                                if gop.final_earliest_pts || stream.sinkpad.is_eos() {
+                                if gop.final_earliest_pts || stream.is_eos() {
                                     // Chunk should be split off at exactly this point
                                     gst::debug!(
                                         CAT,
@@ -1553,7 +1577,7 @@ impl FMP4Mux {
                                 // Or the fragment does not start actually at a keyframe in which case
                                 // we just don't care.
                                 if previous_gop.is_some_and(|gop| gop.final_end_pts)
-                                    || stream.sinkpad.is_eos()
+                                    || stream.is_eos()
                                     || buffer_idx != 0
                                 {
                                     gst::debug!(
@@ -1674,7 +1698,7 @@ impl FMP4Mux {
                     .queued_gops
                     .iter()
                     .enumerate()
-                    .find(|(_gop_idx, gop)| gop.final_end_pts || stream.sinkpad.is_eos())
+                    .find(|(_gop_idx, gop)| gop.final_end_pts || stream.is_eos())
                 {
                     Some(gop) => gop,
                     None => {
@@ -1775,7 +1799,7 @@ impl FMP4Mux {
                     // inside this chunk past fragment_end_pts, or ends before fragment_end_pts
                     // while a newer GOP reaches it.
                     if let Some(oldest_gop) = stream.queued_gops.back()
-                        && (oldest_gop.final_end_pts || stream.sinkpad.is_eos())
+                        && (oldest_gop.final_end_pts || stream.is_eos())
                     {
                         gst::trace!(
                             CAT,
@@ -1809,7 +1833,7 @@ impl FMP4Mux {
                 // Close the fragment if the last buffer of a finalized GOP
                 // starts in this chunk and stretches past fragment_end_pts
                 if stream.queued_gops.iter().any(|gop| {
-                    (gop.final_end_pts || stream.sinkpad.is_eos())
+                    (gop.final_end_pts || stream.is_eos())
                         && gop.end_pts >= fragment_end_pts
                         && gop.buffers.last().is_some_and(|b| b.pts < chunk_end_pts)
                 }) {
@@ -1835,7 +1859,7 @@ impl FMP4Mux {
                             gop.start_pts,
                             gop.end_pts,
                         );
-                        if gop.start_pts > chunk_end_pts {
+                        if gop.earliest_pts > chunk_end_pts {
                             gst::debug!(
                                 CAT,
                                 obj = stream.sinkpad,
@@ -1852,7 +1876,7 @@ impl FMP4Mux {
                         .queued_gops
                         .iter()
                         .enumerate()
-                        .find(|(_idx, gop)| gop.final_earliest_pts || stream.sinkpad.is_eos())
+                        .find(|(_idx, gop)| gop.final_earliest_pts || stream.is_eos())
                     {
                         Some(res) => res,
                         None => {
@@ -1871,7 +1895,7 @@ impl FMP4Mux {
                         "GOP {gop_idx} start PTS {}, GOP end PTS {} (final {})",
                         gop.start_pts,
                         gop.end_pts,
-                        gop.final_end_pts || stream.sinkpad.is_eos(),
+                        gop.final_end_pts || stream.is_eos(),
                     );
                     let last_pts = gop.buffers.last().map(|b| b.pts);
 
@@ -1927,7 +1951,7 @@ impl FMP4Mux {
 
                     // We can only finish a fragment if the first GOP has a final end PTS and it
                     // ends at or after the fragment end PTS.
-                    if gop.final_end_pts || stream.sinkpad.is_eos() {
+                    if gop.final_end_pts || stream.is_eos() {
                         gst::trace!(
                             CAT,
                             obj = stream.sinkpad,
@@ -2134,7 +2158,7 @@ impl FMP4Mux {
         assert!(
             timeout
                 || need_new_header
-                || stream.sinkpad.is_eos()
+                || stream.is_eos()
                 || stream.late_gop
                 || stream
                     .queued_gops
@@ -2186,7 +2210,7 @@ impl FMP4Mux {
                     "Current GOP start {} end {} (final {})",
                     gop.start_pts,
                     gop.end_pts,
-                    gop.final_end_pts || stream.sinkpad.is_eos() || stream.caps_or_tag_change()
+                    gop.final_end_pts || stream.is_eos() || stream.caps_or_tag_change()
                 );
 
                 let split_index = gop
@@ -2250,7 +2274,7 @@ impl FMP4Mux {
 
                     break;
                 } else {
-                    if !gop.final_end_pts && !stream.sinkpad.is_eos() {
+                    if !gop.final_end_pts && !stream.is_eos() {
                         gst::warning!(
                             CAT,
                             obj = stream.sinkpad,
@@ -2283,29 +2307,25 @@ impl FMP4Mux {
         let chunk_strategy = get_chunk_strategy(settings);
 
         if chunk_strategy.is_chunk_mode() {
-            // When fragment_filled is true but all remaining data starts past
-            // the fragment end, fallback to chunk boundaries so the drain can
-            // make progress.
-            let mut fragment_filled = fragment_filled;
-
-            // Check if the oldest queued GOP starts at or after fragment end
-            // PTS. If fragment_filled is true but all remaining data starts
-            // past the fragment end, this stream has no data within this
-            // fragment. Fall through to chunk boundaries to avoid stalling
-            // the drain.
+            // A late keyframe GOP starting at or after fragment_end_pts belongs to the next
+            // fragment, not the closing one.
             if fragment_filled
-                && stream
-                    .queued_gops
-                    .back()
-                    .is_some_and(|gop| gop.start_pts >= fragment_end_pts)
+                && !need_new_header
+                && !stream.delta_frames.intra_only()
+                && stream.queued_gops.back().is_some_and(|gop| {
+                    gop.start_pts >= fragment_end_pts
+                        && !gop.buffers.first().is_some_and(|b| {
+                            b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+                        })
+                })
             {
                 gst::trace!(
                     CAT,
                     obj = stream.sinkpad,
-                    "Fragment filled but GOP starts after fragment end PTS {}, falling through to chunk boundaries",
+                    "Fragment filled and oldest GOP is a keyframe at or after fragment end PTS {}, deferring to next fragment",
                     fragment_end_pts,
                 );
-                fragment_filled = false;
+                return Ok(gops);
             }
 
             let dequeue_end_pts = if let Some(chunk_end_pts) = chunk_end_pts {
@@ -2328,27 +2348,6 @@ impl FMP4Mux {
                 assert!(settings.chunk_duration.is_some());
                 // Fragment is not filled and we either have a full chunk or timeout
                 chunk_start_pts + settings.chunk_duration.unwrap()
-            };
-
-            // When a finalized split-GOP from a fragment boundary exists with end
-            // before dequeue_end_pts, restrict the drain to its end to prevent the
-            // next GOP's data from leaking in.
-            let dequeue_end_pts = if stream.queued_gops.len() >= 2 {
-                stream
-                    .queued_gops
-                    .iter()
-                    .filter(|g| {
-                        g.start_pts == chunk_start_pts
-                            && g.buffers.first().is_some_and(|b| {
-                                b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
-                            })
-                            && g.end_pts < dequeue_end_pts
-                    })
-                    .fold(dequeue_end_pts, |min_end, gop| {
-                        std::cmp::min(min_end, gop.end_pts)
-                    })
-            } else {
-                dequeue_end_pts
             };
 
             gst::trace!(
@@ -2375,7 +2374,7 @@ impl FMP4Mux {
                         "Fragment filled, current GOP start {} end {} (final {})",
                         gop.start_pts,
                         gop.end_pts,
-                        gop.final_end_pts || stream.sinkpad.is_eos() || need_new_header,
+                        gop.final_end_pts || stream.is_eos() || need_new_header,
                     );
 
                     // If we have a final GOP, EOS or caps change then include it as long as
@@ -2385,7 +2384,7 @@ impl FMP4Mux {
                     //
                     // The second case would happen if no GOP ends between the last chunk of the
                     // fragment and the fragment duration.
-                    if (gop.final_end_pts || stream.sinkpad.is_eos() || need_new_header)
+                    if (gop.final_end_pts || stream.is_eos() || need_new_header)
                         && (gop.end_pts <= dequeue_end_pts
                             || (gops.is_empty() && chunk_end_pts.is_none()))
                     {
@@ -2402,7 +2401,14 @@ impl FMP4Mux {
                             } else {
                                 gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP");
                             }
-                            gops.push(stream.queued_gops.pop_back().unwrap());
+                            let popped = stream.queued_gops.pop_back().unwrap();
+                            let popped_end_pts = popped.end_pts;
+                            gops.push(popped);
+                            if popped_end_pts >= fragment_end_pts
+                                && !stream.delta_frames.intra_only()
+                            {
+                                break;
+                            }
                         } else {
                             // GOP extends past the fragment boundary. Split it at
                             // the fragment end PTS so only data within the fragment
@@ -2439,14 +2445,15 @@ impl FMP4Mux {
 
                             gop.start_pts = gop.buffers[0].pts;
                             gop.start_dts = gop.buffers[0].dts;
-                            gop.earliest_pts_position = gop.buffers[0].pts_position;
-                            gop.earliest_pts = gop.buffers[0].pts;
+                            let earliest = gop.buffers.iter().min_by_key(|b| b.pts).unwrap();
+                            gop.earliest_pts = earliest.pts;
+                            gop.earliest_pts_position = earliest.pts_position;
 
                             gst::trace!(
                                 CAT,
                                 obj = stream.sinkpad,
                                 "Splitting GOP and keeping PTS {}",
-                                gop.buffers[0].pts,
+                                gop.earliest_pts,
                             );
 
                             let queue_gop = Gop {
@@ -2454,7 +2461,7 @@ impl FMP4Mux {
                                 start_dts,
                                 earliest_pts,
                                 final_earliest_pts: true,
-                                end_pts: gop.start_pts,
+                                end_pts: gop.earliest_pts,
                                 final_end_pts: true,
                                 end_dts: gop.start_dts,
                                 earliest_pts_position,
@@ -2474,7 +2481,7 @@ impl FMP4Mux {
                     //
                     // If this is not the first stream then take an incomplete GOP.
                     if gop.start_pts >= dequeue_end_pts
-                        || (!gop.final_earliest_pts && !stream.sinkpad.is_eos() && !need_new_header)
+                        || (!gop.final_earliest_pts && !stream.is_eos() && !need_new_header)
                     {
                         gst::trace!(CAT, obj = stream.sinkpad, "GOP starts after fragment end",);
                         break;
@@ -2495,21 +2502,32 @@ impl FMP4Mux {
                         "Chunk filled, current GOP start {} end {} (final {})",
                         gop.start_pts,
                         gop.end_pts,
-                        gop.final_end_pts || stream.sinkpad.is_eos() || need_new_header
+                        gop.final_end_pts || stream.is_eos() || need_new_header
                     );
                 }
 
                 if gop.end_pts <= dequeue_end_pts
-                    && (gop.final_end_pts || stream.sinkpad.is_eos() || need_new_header)
+                    && (gop.final_end_pts || stream.is_eos() || need_new_header)
                 {
-                    gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
-                    gops.push(stream.queued_gops.pop_back().unwrap());
-                } else if gop.start_pts >= dequeue_end_pts
-                    || (!gop.final_earliest_pts && !stream.sinkpad.is_eos() && !need_new_header)
+                    if !gop.final_end_pts && !stream.is_eos() && need_new_header {
+                        stream.pushed_incomplete_gop = true;
+                        gst::trace!(CAT, obj = stream.sinkpad, "Pushing incomplete GOP");
+                    } else {
+                        gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+                    }
+                    let popped = stream.queued_gops.pop_back().unwrap();
+                    let popped_end_pts = popped.end_pts;
+                    gops.push(popped);
+                    if popped_end_pts >= fragment_end_pts && !stream.delta_frames.intra_only() {
+                        break;
+                    }
+                } else if gop.earliest_pts >= dequeue_end_pts
+                    || (!gop.final_earliest_pts && !stream.is_eos() && !need_new_header)
                 {
                     gst::trace!(CAT, obj = stream.sinkpad, "GOP starts after chunk end",);
                     break;
                 } else {
+                    let stream_is_eos = stream.is_eos();
                     let gop = stream.queued_gops.back_mut().unwrap();
 
                     let start_pts = gop.start_pts;
@@ -2520,10 +2538,11 @@ impl FMP4Mux {
                     let mut split_index = None;
 
                     for (idx, buffer) in gop.buffers.iter().enumerate() {
-                        if buffer.pts >= dequeue_end_pts {
+                        if buffer.pts < dequeue_end_pts {
+                            split_index = Some(idx);
+                        } else if split_index.is_some() {
                             break;
                         }
-                        split_index = Some(idx);
                     }
                     let split_index = match split_index {
                         Some(split_index) => split_index,
@@ -2542,8 +2561,13 @@ impl FMP4Mux {
                     // The last buffer of the GOP starts before the chunk end but ends
                     // after the end. We still take it here and remove the whole GOP.
                     if split_index == gop.buffers.len() - 1 {
-                        if gop.final_end_pts || stream.sinkpad.is_eos() || need_new_header {
-                            gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+                        if gop.final_end_pts || stream_is_eos || need_new_header {
+                            if !gop.final_end_pts && !stream_is_eos && need_new_header {
+                                stream.pushed_incomplete_gop = true;
+                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing incomplete GOP");
+                            } else {
+                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+                            }
                             gops.push(stream.queued_gops.pop_back().unwrap());
                         } else {
                             gst::trace!(
@@ -2561,14 +2585,15 @@ impl FMP4Mux {
 
                     gop.start_pts = gop.buffers[0].pts;
                     gop.start_dts = gop.buffers[0].dts;
-                    gop.earliest_pts_position = gop.buffers[0].pts_position;
-                    gop.earliest_pts = gop.buffers[0].pts;
+                    let earliest = gop.buffers.iter().min_by_key(|b| b.pts).unwrap();
+                    gop.earliest_pts = earliest.pts;
+                    gop.earliest_pts_position = earliest.pts_position;
 
                     gst::trace!(
                         CAT,
                         obj = stream.sinkpad,
                         "Splitting GOP and keeping PTS {}",
-                        gop.buffers[0].pts,
+                        gop.earliest_pts,
                     );
 
                     let queue_gop = Gop {
@@ -2576,7 +2601,7 @@ impl FMP4Mux {
                         start_dts,
                         earliest_pts,
                         final_earliest_pts: true,
-                        end_pts: gop.start_pts,
+                        end_pts: gop.earliest_pts,
                         final_end_pts: true,
                         end_dts: gop.start_dts,
                         earliest_pts_position,
@@ -2627,7 +2652,7 @@ impl FMP4Mux {
                     "Current GOP start {} end {} (final {})",
                     gop.start_pts,
                     gop.end_pts,
-                    gop.final_end_pts || stream.sinkpad.is_eos() || stream.caps_or_tag_change()
+                    gop.final_end_pts || stream.is_eos() || stream.caps_or_tag_change()
                 );
 
                 let end_pts = gop.end_pts;
@@ -2637,7 +2662,7 @@ impl FMP4Mux {
                 // If there was no complete GOP at all yet then it might be bigger than the
                 // fragment duration. In this case we might not be able to handle the latency
                 // requirements in a live pipeline.
-                if !gop.final_end_pts && !stream.sinkpad.is_eos() {
+                if !gop.final_end_pts && !stream.is_eos() {
                     gst::trace!(
                         CAT,
                         obj = stream.sinkpad,
@@ -2933,7 +2958,7 @@ impl FMP4Mux {
                     .streams
                     .iter()
                     .find(|s| {
-                        (!s.sinkpad.is_eos() || all_eos)
+                        (!s.is_eos() || !s.queued_gops.is_empty() || all_eos)
                             && s.queued_gops.back().is_some_and(|gop| {
                                 gop.start_pts <= fragment_end_pts
                                 // In chunk mode we might've drained a partial GOP as a chunk after
@@ -2988,12 +3013,12 @@ impl FMP4Mux {
         );
 
         let mut earlier_streams_empty = true;
-        for (idx, stream) in state.streams.iter_mut().enumerate() {
+        for idx in 0..state.streams.len() {
             let drain_all =
                 !chunk_mode && all_eos && earlier_streams_empty && chunk_end_pts.is_some();
-            let gops = self.drain_buffers_one_stream(
+            let gops = match self.drain_buffers_one_stream(
                 settings,
-                stream,
+                &mut state.streams[idx],
                 state.need_new_header,
                 timeout,
                 all_eos,
@@ -3007,7 +3032,17 @@ impl FMP4Mux {
                 // inter-frames before an intra-frame anyway.
                 state.sent_headers && fragment_start,
                 fragment_filled,
-            )?;
+            ) {
+                Ok(gops) => gops,
+                Err(err) => {
+                    for s in &mut state.streams {
+                        s.fragment_filled = false;
+                        s.chunk_filled = false;
+                    }
+                    return Err(err);
+                }
+            };
+            let stream = &mut state.streams[idx];
             earlier_streams_empty &= stream.queued_gops.is_empty();
             stream.fragment_filled = false;
             stream.chunk_filled = false;
@@ -3046,7 +3081,10 @@ impl FMP4Mux {
                                 chunk_start_pts + settings.chunk_duration.unwrap()
                             }
                     });
-                    if stream.sinkpad.is_eos() || stream_after_chunk {
+                    if stream.is_eos()
+                        || stream_after_chunk
+                        || (state.need_new_header && stream.queued_gops.is_empty())
+                    {
                         // This is handled below generally if nothing was dequeued
                     } else {
                         if settings.chunk_duration.is_some() {
@@ -3352,9 +3390,11 @@ impl FMP4Mux {
         } else if state.need_new_header {
             gst::info!(CAT, imp = self, "Draining on caps change");
         } else {
-            if state.streams.iter().any(|stream| {
-                !stream.chunk_filled && !stream.fragment_filled && !stream.sinkpad.is_eos()
-            }) {
+            if state
+                .streams
+                .iter()
+                .any(|stream| !stream.chunk_filled && !stream.fragment_filled && !stream.is_eos())
+            {
                 return Ok((None, DrainResult::Done));
             }
             gst::info!(
@@ -3684,8 +3724,12 @@ impl FMP4Mux {
 
         state.end_pts = Some(chunk_end_pts);
 
-        // Update for the start PTS of the next fragment / chunk
-        if fragment_filled || state.need_new_header {
+        // Update for the start PTS of the next fragment / chunk.
+        // During a pending header update, only advance fragment_start_pts once all queued old-epoch
+        // GOPs have finished draining so intermediate chunks do not become delta-start fragments.
+        let finish_header_drain =
+            state.need_new_header && state.streams.iter().all(|s| s.queued_gops.is_empty());
+        if fragment_filled || finish_header_drain {
             state.fragment_start_pts = Some(chunk_end_pts);
             self.calculate_fragment_end_pts(settings, state);
             gst::info!(
@@ -5227,7 +5271,7 @@ impl AggregatorImpl for FMP4Mux {
 
             self.queue_available_buffers(&mut state, &settings, timeout)?;
 
-            all_eos = state.streams.iter().all(|stream| stream.sinkpad.is_eos());
+            all_eos = state.streams.iter().all(|stream| stream.is_eos());
             if all_eos {
                 gst::debug!(CAT, imp = self, "All streams are EOS now");
 
@@ -5305,7 +5349,7 @@ impl AggregatorImpl for FMP4Mux {
         }
 
         // all drained then check if a new header is needed
-        if need_new_header {
+        if need_new_header && res.is_ok() {
             let mut state = self.state.lock().unwrap();
             gst::info!(
                 CAT,
