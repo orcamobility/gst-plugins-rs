@@ -2509,7 +2509,12 @@ impl FMP4Mux {
                 if gop.end_pts <= dequeue_end_pts
                     && (gop.final_end_pts || stream.is_eos() || need_new_header)
                 {
-                    gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+                    if !gop.final_end_pts && !stream.is_eos() && need_new_header {
+                        stream.pushed_incomplete_gop = true;
+                        gst::trace!(CAT, obj = stream.sinkpad, "Pushing incomplete GOP");
+                    } else {
+                        gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+                    }
                     let popped = stream.queued_gops.pop_back().unwrap();
                     let popped_end_pts = popped.end_pts;
                     gops.push(popped);
@@ -2557,7 +2562,12 @@ impl FMP4Mux {
                     // after the end. We still take it here and remove the whole GOP.
                     if split_index == gop.buffers.len() - 1 {
                         if gop.final_end_pts || stream_is_eos || need_new_header {
-                            gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+                            if !gop.final_end_pts && !stream_is_eos && need_new_header {
+                                stream.pushed_incomplete_gop = true;
+                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing incomplete GOP");
+                            } else {
+                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
+                            }
                             gops.push(stream.queued_gops.pop_back().unwrap());
                         } else {
                             gst::trace!(
@@ -3071,7 +3081,10 @@ impl FMP4Mux {
                                 chunk_start_pts + settings.chunk_duration.unwrap()
                             }
                     });
-                    if stream.is_eos() || stream_after_chunk {
+                    if stream.is_eos()
+                        || stream_after_chunk
+                        || (state.need_new_header && stream.queued_gops.is_empty())
+                    {
                         // This is handled below generally if nothing was dequeued
                     } else {
                         if settings.chunk_duration.is_some() {
@@ -3711,8 +3724,12 @@ impl FMP4Mux {
 
         state.end_pts = Some(chunk_end_pts);
 
-        // Update for the start PTS of the next fragment / chunk
-        if fragment_filled || state.need_new_header {
+        // Update for the start PTS of the next fragment / chunk.
+        // During a pending header update, only advance fragment_start_pts once all queued old-epoch
+        // GOPs have finished draining so intermediate chunks do not become delta-start fragments.
+        let finish_header_drain =
+            state.need_new_header && state.streams.iter().all(|s| s.queued_gops.is_empty());
+        if fragment_filled || finish_header_drain {
             state.fragment_start_pts = Some(chunk_end_pts);
             self.calculate_fragment_end_pts(settings, state);
             gst::info!(
@@ -5332,7 +5349,7 @@ impl AggregatorImpl for FMP4Mux {
         }
 
         // all drained then check if a new header is needed
-        if need_new_header {
+        if need_new_header && res.is_ok() {
             let mut state = self.state.lock().unwrap();
             gst::info!(
                 CAT,
