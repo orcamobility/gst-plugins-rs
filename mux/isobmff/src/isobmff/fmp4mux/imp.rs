@@ -434,6 +434,11 @@ impl Stream {
         self.queued_gops.clear();
         self.current_position = gst::ClockTime::MIN_SIGNED;
         self.fragment_filled = false;
+        self.chunk_filled = false;
+        self.late_gop = false;
+        self.pushed_incomplete_gop = false;
+        self.earliest_pts = None;
+        self.end_pts = None;
         self.pre_queue.clear();
         self.running_time_utc_time_mapping = None;
         self.pending_split_now.clear();
@@ -514,10 +519,13 @@ impl State {
         self.current_offset = 0;
         self.fragment_offsets.clear();
         self.pending_split_at_running_time_requests.clear();
+        self.earliest_pts = None;
         self.end_pts = None;
+        self.start_dts = None;
         self.fragment_start_pts = None;
         self.fragment_end_pts = None;
         self.chunk_start_pts = None;
+        self.timeout_delay = gst::ClockTime::ZERO;
     }
 
     fn stream_from_pad(&self, pad: &gst_base::AggregatorPad) -> Option<&Stream> {
