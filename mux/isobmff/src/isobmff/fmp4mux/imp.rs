@@ -2506,10 +2506,9 @@ impl FMP4Mux {
                         return Err(gst_base::AGGREGATOR_FLOW_NEED_DATA);
                     } else if !need_new_header
                         && !stream.delta_frames.intra_only()
-                        && !gop
-                            .buffers
-                            .first()
-                            .is_some_and(|b| b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT))
+                        && !gop.buffers.first().is_some_and(|b| {
+                            b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+                        })
                     {
                         gst::trace!(
                             CAT,
