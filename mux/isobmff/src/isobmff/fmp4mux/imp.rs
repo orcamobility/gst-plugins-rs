@@ -353,6 +353,14 @@ struct Stream {
 
     /// Information needed for creating `chnl` box
     chnl_layout_info: Option<ChnlLayoutInfo>,
+
+    /// Fixed decode-time shift (`earliest_pts - start_dts` on first emitted sample) so
+    /// reordered B-frame chunk splits keep a continuous decode timeline without per-chunk rebasing.
+    decode_origin_offset: Option<gst::Signed<gst::ClockTime>>,
+
+    /// Committed decode cursor in track timescale ticks so `tfdt_{k+1} == tfdt_k + sum(dur_k)`
+    /// holds without ±1 tick rounding drift across chunk/fragment boundaries.
+    next_decode_tick: Option<u64>,
 }
 
 impl Stream {
@@ -446,6 +454,8 @@ impl Stream {
         self.pushed_incomplete_gop = false;
         self.earliest_pts = None;
         self.end_pts = None;
+        self.decode_origin_offset = None;
+        self.next_decode_tick = None;
         self.pre_queue.clear();
         self.running_time_utc_time_mapping = None;
         self.pending_split_now.clear();
@@ -2735,7 +2745,8 @@ impl FMP4Mux {
     fn flatten_gops(
         &self,
         idx: usize,
-        stream: &Stream,
+        stream: &mut Stream,
+        timescale: u32,
         gops: Vec<Gop>,
     ) -> Result<
         Option<(
@@ -2755,6 +2766,8 @@ impl FMP4Mux {
             Option<gst::Signed<gst::ClockTime>>,
             // Start NTP time (either matches start_dts if required or earliest_pts)
             Option<gst::ClockTime>,
+            // Committed base media decode time in track timescale ticks
+            u64,
         )>,
         gst::FlowError,
     > {
@@ -2770,6 +2783,7 @@ impl FMP4Mux {
         // Also calculate the earliest PTS / start DTS here, which needs to consider GAP
         // buffers too.
         let mut buffers = VecDeque::with_capacity(gop_buffers.len());
+        let mut buffer_pts = Vec::with_capacity(gop_buffers.len());
         let mut earliest_pts = None;
         let mut earliest_pts_position = None;
         let mut start_dts = None;
@@ -2858,12 +2872,15 @@ impl FMP4Mux {
                 Some(offset)
             };
 
+            buffer_pts.push(buffer.pts);
             buffers.push_back(Buffer {
                 idx,
                 buffer: buffer.buffer,
                 timestamp,
                 duration,
+                duration_ticks: None,
                 composition_time_offset,
+                composition_time_offset_ticks: None,
             });
         }
 
@@ -2880,36 +2897,83 @@ impl FMP4Mux {
         let start_dts = start_dts;
         let start_dts_position = start_dts_position;
 
-        // Now need to adjust for negative DTS, which does not only include actually
-        // negative DTS but also start DTS being before earliest PTS in general (i.e.
-        // negative DTS but the whole timeline is shifted above zero).
-        //
-        // The buffer with the start DTS (i.e. the first buffer) gets assigned to DTS
-        // zero (i.e. value of tfdt) in each fragment due to MP4 working based on all
-        // samples having increasing DTS by the duration of each sample.
-        //
-        // We're setting the tfdt to the earliest PTS of the fragment as it is supposed
-        // to be the sum of all sample durations of all previous fragments, so we
-        // need to shift all composition time offsets by the difference between the start DTS and
-        // the earliest PTS.
-        if stream.delta_frames.requires_dts() {
-            let offset =
-                i64::try_from((earliest_pts - start_dts.unwrap()).nseconds()).map_err(|_| {
-                    gst::error!(
-                        CAT,
-                        obj = stream.sinkpad,
-                        "Too big earliest PTS / start DTS difference"
-                    );
-                    gst::FlowError::Error
-                })?;
-
-            if offset != 0 {
-                for buffer in &mut buffers {
-                    buffer.composition_time_offset =
-                        Some(buffer.composition_time_offset.unwrap() - offset)
-                }
+        // Establish the stream's decode-time shift once on its first emitted chunk so
+        // splitting reordered B-frames across chunks never rebases tfdt backwards, and
+        // quantize durations & tfdt in integer track ticks to eliminate ±1 tick drift.
+        let decode_origin_offset = *stream.decode_origin_offset.get_or_insert_with(|| {
+            if stream.delta_frames.requires_dts() {
+                gst::Signed::Positive(earliest_pts) - start_dts.unwrap()
+            } else {
+                gst::Signed::Positive(gst::ClockTime::ZERO)
             }
+        });
+
+        let ns_to_ticks = |t: gst::ClockTime| -> Result<u64, gst::FlowError> {
+            t.nseconds()
+                .mul_div_round(timescale as u64, gst::ClockTime::SECOND.nseconds())
+                .ok_or_else(|| {
+                    gst::error!(CAT, obj = stream.sinkpad, "Timestamp timescale overflow");
+                    gst::FlowError::Error
+                })
+        };
+
+        let first_decode_ns = (buffers[0].timestamp + decode_origin_offset)
+            .positive()
+            .unwrap_or(gst::ClockTime::ZERO);
+        let nominal_start_tick = ns_to_ticks(first_decode_ns)?;
+        let base_decode_ticks = match stream.next_decode_tick {
+            Some(prev_tick) if nominal_start_tick <= prev_tick.saturating_add(1) => prev_tick,
+            _ => nominal_start_tick,
+        };
+
+        let origin_offset_ns = if stream.delta_frames.requires_dts() {
+            i64::try_from(decode_origin_offset.nseconds()).map_err(|_| {
+                gst::error!(
+                    CAT,
+                    obj = stream.sinkpad,
+                    "Too big earliest PTS / start DTS difference"
+                );
+                gst::FlowError::Error
+            })?
+        } else {
+            0
+        };
+
+        let mut cur_tick = base_decode_ticks;
+        for (buffer, pts) in buffers.iter_mut().zip(buffer_pts.into_iter()) {
+            let sample_end_ns =
+                (buffer.timestamp + gst::Signed::Positive(buffer.duration) + decode_origin_offset)
+                    .positive()
+                    .unwrap_or(gst::ClockTime::ZERO);
+            let ideal_end_tick = ns_to_ticks(sample_end_ns)?;
+            let dur_ticks = if ideal_end_tick > cur_tick {
+                u32::try_from(ideal_end_tick - cur_tick).map_err(|_| {
+                    gst::error!(CAT, obj = stream.sinkpad, "Too big sample duration");
+                    gst::FlowError::Error
+                })?
+            } else {
+                u32::try_from(ns_to_ticks(buffer.duration)?).map_err(|_| {
+                    gst::error!(CAT, obj = stream.sinkpad, "Too big sample duration");
+                    gst::FlowError::Error
+                })?
+            };
+            buffer.duration_ticks = Some(dur_ticks);
+
+            if stream.delta_frames.requires_dts() {
+                let pts_tick = ns_to_ticks(pts)?;
+                let cto_ticks =
+                    i32::try_from(pts_tick as i128 - cur_tick as i128).map_err(|_| {
+                        gst::error!(CAT, obj = stream.sinkpad, "Too big composition time offset");
+                        gst::FlowError::Error
+                    })?;
+                buffer.composition_time_offset_ticks = Some(cto_ticks);
+                buffer.composition_time_offset =
+                    Some(buffer.composition_time_offset.unwrap() - origin_offset_ns);
+            }
+
+            cur_tick = cur_tick.saturating_add(dur_ticks as u64);
         }
+        stream.next_decode_tick = Some(cur_tick);
 
         Ok(Some((
             buffers,
@@ -2920,6 +2984,7 @@ impl FMP4Mux {
             start_dts_position,
             end_dts,
             start_ntp_time,
+            base_decode_ticks,
         )))
     }
 
@@ -3164,6 +3229,7 @@ impl FMP4Mux {
                     FragmentHeaderStream {
                         caps: stream.caps.clone(),
                         start_time: None,
+                        base_decode_ticks: None,
                         start_ntp_time: None,
                         delta_frames: stream.delta_frames,
                         trak_timescale,
@@ -3198,7 +3264,8 @@ impl FMP4Mux {
             );
 
             // First flatten all GOPs into a single `Vec`
-            let buffers = self.flatten_gops(idx, stream, gops)?;
+            let timescale = stream.timescale();
+            let buffers = self.flatten_gops(idx, stream, timescale, gops)?;
             let (
                 buffers,
                 earliest_pts,
@@ -3208,6 +3275,7 @@ impl FMP4Mux {
                 start_dts_position,
                 _end_dts,
                 start_ntp_time,
+                base_decode_ticks,
             ) = match buffers {
                 Some(res) => res,
                 None => {
@@ -3217,6 +3285,7 @@ impl FMP4Mux {
                         FragmentHeaderStream {
                             caps: stream.caps.clone(),
                             start_time: None,
+                            base_decode_ticks: None,
                             start_ntp_time: None,
                             delta_frames: stream.delta_frames,
                             trak_timescale,
@@ -3254,13 +3323,8 @@ impl FMP4Mux {
             drained_streams.push((
                 FragmentHeaderStream {
                     caps: stream.caps.clone(),
-                    // We're setting the tfdt to the earliest PTS of the fragment as it is supposed
-                    // to be the sum of all sample durations of all previous fragments.
-                    //
-                    // In case of negative DTS this is not the same as the start DTS of the
-                    // fragment (actually negative or negative but the whole PTS/DTS timeline is
-                    // shifted above zero) so instead we work with the earliest PTS.
                     start_time: Some(earliest_pts),
+                    base_decode_ticks: Some(base_decode_ticks),
                     start_ntp_time,
                     delta_frames: stream.delta_frames,
                     trak_timescale,
@@ -4214,6 +4278,8 @@ impl FMP4Mux {
                 elst_infos: Vec::new(),
                 pending_split_now: Vec::new(),
                 chnl_layout_info,
+                decode_origin_offset: None,
+                next_decode_tick: None,
             });
         }
 
