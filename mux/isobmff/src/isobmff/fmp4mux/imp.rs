@@ -670,6 +670,18 @@ impl FMP4Mux {
 
         // Pop buffer here, it will be stored in the pre-queue after calculating its timestamps
         let Some(mut buffer) = stream.sinkpad.pop_buffer() else {
+            if self.obj().class().as_ref().variant == Variant::FragmentedONVIF
+                && stream.running_time_utc_time_mapping.is_none()
+                && !stream.pre_queue.is_empty()
+                && stream.sinkpad.is_eos()
+            {
+                gst::error!(
+                    CAT,
+                    obj = stream.sinkpad,
+                    "Got EOS before receiving any UTC reference timestamp"
+                );
+                return Err(gst::FlowError::Error);
+            }
             return Ok(None);
         };
         Self::check_buffer(&mut buffer, stream)?;
