@@ -1316,12 +1316,14 @@ impl FMP4Mux {
                     dts.display(),
                 );
 
-                // Cap previous GOP end at the next GOP's start so an overlapping declared
-                // duration on the previous GOP's last frame does not extend past the keyframe.
+                // Cap previous GOP end at the next GOP's start without shrinking below any
+                // presentation timestamp already queued inside the previous GOP.
                 prev_gop.end_pts = prev_gop
                     .buffers
-                    .last()
-                    .map_or(pts, |b| std::cmp::max(b.pts, pts));
+                    .iter()
+                    .map(|b| b.pts)
+                    .max()
+                    .map_or(pts, |max_pts| std::cmp::max(max_pts, pts));
                 prev_gop.end_dts = dts.opt_max(prev_gop.buffers.last().and_then(|b| b.dts));
 
                 if !delta_frames.requires_dts() {
@@ -1398,8 +1400,10 @@ impl FMP4Mux {
                     if let Some(prev_gop) = stream.queued_gops.get_mut(1) {
                         let new_end_pts = prev_gop
                             .buffers
-                            .last()
-                            .map_or(pts, |b| std::cmp::max(b.pts, pts));
+                            .iter()
+                            .map(|b| b.pts)
+                            .max()
+                            .map_or(pts, |max_pts| std::cmp::max(max_pts, pts));
                         if prev_gop.end_pts != new_end_pts {
                             gst::debug!(
                                 CAT,
