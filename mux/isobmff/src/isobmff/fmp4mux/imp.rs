@@ -2504,6 +2504,19 @@ impl FMP4Mux {
                             "Don't have a full GOP at the end of a fragment for the first stream"
                         );
                         return Err(gst_base::AGGREGATOR_FLOW_NEED_DATA);
+                    } else if !need_new_header
+                        && !stream.delta_frames.intra_only()
+                        && !gop
+                            .buffers
+                            .first()
+                            .is_some_and(|b| b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT))
+                    {
+                        gst::trace!(
+                            CAT,
+                            obj = stream.sinkpad,
+                            "Deferring incomplete follower keyframe GOP to next fragment"
+                        );
+                        break;
                     } else {
                         gst::info!(CAT, obj = stream.sinkpad, "Including incomplete GOP");
                     }
@@ -2965,11 +2978,12 @@ impl FMP4Mux {
             // In fragment mode, each chunk is a full fragment. Otherwise, in chunk mode,
             // this fragment is filled if it is filled for the first non-EOS (or first, at EOS)
             // stream that has a GOP inside this chunk
-            !chunk_mode
-                || state
+            let ref_stream_idx = if chunk_mode {
+                state
                     .streams
                     .iter()
-                    .find(|s| {
+                    .enumerate()
+                    .find(|(_, s)| {
                         (!s.is_eos() || !s.queued_gops.is_empty() || all_eos)
                             && s.queued_gops.back().is_some_and(|gop| {
                                 gop.start_pts <= fragment_end_pts
@@ -2983,7 +2997,30 @@ impl FMP4Mux {
                                 })
                             })
                     })
-                    .is_some_and(|s| s.fragment_filled)
+                    .map(|(idx, _)| idx)
+            } else {
+                None
+            };
+            let mut filled =
+                !chunk_mode || ref_stream_idx.is_some_and(|idx| state.streams[idx].fragment_filled);
+
+            // Do not close a chunked fragment while another inter-frame stream still has an
+            // already-partially-emitted open GOP extending past fragment_end_pts.
+            if filled && chunk_mode && !state.need_new_header && !all_eos {
+                let other_open_delta_gop = state.streams.iter().enumerate().any(|(idx, s)| {
+                    Some(idx) != ref_stream_idx
+                        && !s.delta_frames.intra_only()
+                        && s.queued_gops.back().is_some_and(|gop| {
+                            gop.buffers.first().is_some_and(|b| {
+                                b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+                            }) && (!gop.final_end_pts || gop.end_pts > fragment_end_pts)
+                        })
+                });
+                if other_open_delta_gop {
+                    filled = false;
+                }
+            }
+            filled
         };
 
         // In manual-split mode, for each stream exactly as much as requested is dequeued.
@@ -3670,6 +3707,16 @@ impl FMP4Mux {
                 gst::FlowError::Error
             })?;
 
+        let fragment_starts_with_delta = !settings.manual_split
+            && state.streams.iter().enumerate().any(|(idx, s)| {
+                !s.delta_frames.intra_only()
+                    && s.pushed_incomplete_gop
+                    && interleaved_buffers
+                        .iter()
+                        .find(|b| b.idx == idx)
+                        .is_some_and(|b| b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT))
+            });
+
         {
             let buffer = fmp4_fragment_header.get_mut().unwrap();
             buffer.set_pts(min_earliest_pts_position);
@@ -3680,8 +3727,8 @@ impl FMP4Mux {
 
             // Fragment and chunk header is HEADER
             buffer.set_flags(gst::BufferFlags::HEADER);
-            // Chunk header is DELTA_UNIT
-            if !fragment_start {
+            // Chunk header or non-keyframe fragment continuation is DELTA_UNIT
+            if !fragment_start || fragment_starts_with_delta {
                 buffer.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
 
@@ -3752,7 +3799,7 @@ impl FMP4Mux {
             })
             .collect::<gst::BufferList>();
 
-        if settings.write_mfra && fragment_start {
+        if settings.write_mfra && fragment_start && !fragment_starts_with_delta {
             // Write mfra only for the main stream on fragment starts, and if there are no
             // buffers for the main stream in this segment then don't write anything.
             if let Some(FragmentHeaderStream {
