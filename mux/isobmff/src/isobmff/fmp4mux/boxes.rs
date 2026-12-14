@@ -433,10 +433,15 @@ fn write_traf(
             continue;
         }
 
+        let cmaf_video = cfg.variant == crate::isobmff::Variant::CMAF
+            && stream
+                .caps
+                .structure(0)
+                .is_some_and(|s| s.name().starts_with("video/"));
         let data_offset_offset = write_full_box(
             v,
             b"trun",
-            if negative_composition_time_offsets {
+            if negative_composition_time_offsets || cmaf_video {
                 FULL_BOX_VERSION_1
             } else {
                 FULL_BOX_VERSION_0
