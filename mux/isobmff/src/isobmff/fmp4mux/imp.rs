@@ -16,9 +16,9 @@ use std::cmp;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
-use std::mem;
 use std::sync::Mutex;
 
+use super::planner;
 use crate::av1::obu::read_seq_header_obu_bytes;
 use crate::isobmff::ChnlLayoutInfo;
 use crate::isobmff::ChunkMode;
@@ -123,10 +123,6 @@ enum DrainResult {
 impl ChunkStrategy {
     fn is_keyframe(&self) -> bool {
         *self == ChunkStrategy::Keyframe
-    }
-
-    fn is_chunk_mode(&self) -> bool {
-        *self != ChunkStrategy::None
     }
 }
 
@@ -235,11 +231,7 @@ struct PreQueuedBuffer {
     end_dts: Option<gst::Signed<gst::ClockTime>>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum SplitNowType {
-    Chunk,
-    Fragment,
-}
+type SplitNowType = planner::SplitKind;
 
 #[derive(Debug)]
 struct GopBuffer {
@@ -252,6 +244,105 @@ struct GopBuffer {
     ///
     /// There can be multiple if this stream had no buffers for a fragment or chunk.
     split_now: Vec<SplitNowType>,
+}
+
+impl planner::SampleLike for GopBuffer {
+    fn pts_ns(&self) -> u64 {
+        self.pts.nseconds()
+    }
+
+    fn pts_position_ns(&self) -> u64 {
+        self.pts_position.nseconds()
+    }
+
+    fn dts_ns(&self) -> Option<i128> {
+        self.dts.map(|d| match d {
+            gst::Signed::Positive(t) => t.nseconds() as i128,
+            gst::Signed::Negative(t) => -(t.nseconds() as i128),
+        })
+    }
+
+    fn is_delta(&self) -> bool {
+        self.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
+    }
+
+    fn is_gap(&self) -> bool {
+        is_gap_buffer(&self.buffer)
+    }
+
+    fn split_markers(&self) -> &[planner::SplitKind] {
+        &self.split_now
+    }
+
+    fn split_markers_mut(&mut self) -> &mut Vec<planner::SplitKind> {
+        &mut self.split_now
+    }
+}
+
+fn signed_from_i128(v: i128) -> gst::Signed<gst::ClockTime> {
+    if v >= 0 {
+        gst::Signed::Positive(gst::ClockTime::from_nseconds(v as u64))
+    } else {
+        gst::Signed::Negative(gst::ClockTime::from_nseconds(v.unsigned_abs() as u64))
+    }
+}
+
+fn i128_from_signed(v: gst::Signed<gst::ClockTime>) -> i128 {
+    match v {
+        gst::Signed::Positive(t) => t.nseconds() as i128,
+        gst::Signed::Negative(t) => -(t.nseconds() as i128),
+    }
+}
+
+impl From<Gop> for planner::ScheduledGop<GopBuffer> {
+    fn from(g: Gop) -> Self {
+        Self {
+            start_pts_ns: g.start_pts.nseconds(),
+            start_dts_ns: g.start_dts.map(i128_from_signed),
+            earliest_pts_ns: g.earliest_pts.nseconds(),
+            earliest_pts_position_ns: g.earliest_pts_position.nseconds(),
+            final_earliest_pts: g.final_earliest_pts,
+            end_pts_ns: g.end_pts.nseconds(),
+            final_end_pts: g.final_end_pts,
+            end_dts_ns: g.end_dts.map(i128_from_signed),
+            buffers: g.buffers,
+        }
+    }
+}
+
+impl From<planner::ScheduledGop<GopBuffer>> for Gop {
+    fn from(g: planner::ScheduledGop<GopBuffer>) -> Self {
+        Self {
+            start_pts: gst::ClockTime::from_nseconds(g.start_pts_ns),
+            start_dts: g.start_dts_ns.map(signed_from_i128),
+            earliest_pts: gst::ClockTime::from_nseconds(g.earliest_pts_ns),
+            final_earliest_pts: g.final_earliest_pts,
+            end_pts: gst::ClockTime::from_nseconds(g.end_pts_ns),
+            final_end_pts: g.final_end_pts,
+            end_dts: g.end_dts_ns.map(signed_from_i128),
+            earliest_pts_position: gst::ClockTime::from_nseconds(g.earliest_pts_position_ns),
+            buffers: g.buffers,
+        }
+    }
+}
+
+fn settings_to_policy(settings: &Settings) -> planner::Policy {
+    if settings.manual_split {
+        planner::Policy::Manual
+    } else {
+        match get_chunk_strategy(settings) {
+            ChunkStrategy::Duration(d) => planner::Policy::DurationChunk {
+                fragment_duration_ns: settings.fragment_duration.nseconds(),
+                chunk_duration_ns: d.nseconds(),
+            },
+            ChunkStrategy::Keyframe => planner::Policy::KeyframeChunk {
+                fragment_duration_ns: settings.fragment_duration.nseconds(),
+            },
+            ChunkStrategy::None => planner::Policy::FragmentOnly {
+                fragment_duration_ns: settings.fragment_duration.nseconds(),
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2088,7 +2179,7 @@ impl FMP4Mux {
         for stream in &state.streams {
             let (stream_earliest_pts, stream_start_dts) = match stream.queued_gops.back() {
                 None => {
-                    if !all_eos && !timeout && !state.need_new_header {
+                    if !all_eos && !timeout && !state.need_new_header && !stream.is_eos() {
                         earliest_pts = None;
                         start_dts = None;
                         break;
@@ -2099,6 +2190,7 @@ impl FMP4Mux {
                     if !all_eos
                         && !timeout
                         && !state.need_new_header
+                        && !stream.is_eos()
                         && !oldest_gop.final_earliest_pts
                     {
                         earliest_pts = None;
@@ -2163,581 +2255,6 @@ impl FMP4Mux {
                 state.chunk_start_pts,
             );
         }
-    }
-
-    /// Drain buffers from a single stream.
-    #[allow(clippy::too_many_arguments)]
-    fn drain_buffers_one_stream(
-        &self,
-        settings: &Settings,
-        stream: &mut Stream,
-        need_new_header: bool,
-        timeout: bool,
-        all_eos: bool,
-        drain_all: bool,
-        fragment_end_pts: Option<gst::ClockTime>,
-        chunk_start_pts: gst::ClockTime,
-        chunk_end_pts: Option<gst::ClockTime>,
-        check_fragment_start: bool,
-        fragment_filled: bool,
-    ) -> Result<Vec<Gop>, gst::FlowError> {
-        assert!(
-            timeout
-                || need_new_header
-                || stream.is_eos()
-                || stream.late_gop
-                || stream
-                    .queued_gops
-                    .get(1)
-                    .is_some_and(|gop| gop.final_earliest_pts)
-                || settings.chunk_duration.is_some()
-                || settings.manual_split
-        );
-
-        stream.late_gop = false;
-        let mut gops = Vec::with_capacity(stream.queued_gops.len());
-        if stream.queued_gops.is_empty() {
-            return Ok(gops);
-        }
-
-        // In manual-split mode, drain everything until the split-now event as requested.
-        if settings.manual_split {
-            if !stream.fragment_filled && !stream.chunk_filled && !all_eos && !need_new_header {
-                if timeout {
-                    gst::warning!(
-                        CAT,
-                        obj = stream.sinkpad,
-                        "Timeout in manual-split mode ignored",
-                    );
-                }
-                return Ok(gops);
-            }
-
-            if all_eos {
-                gst::trace!(
-                    CAT,
-                    obj = stream.sinkpad,
-                    "Draining from {} until manual split or EOS",
-                    chunk_start_pts,
-                );
-            } else {
-                gst::trace!(
-                    CAT,
-                    obj = stream.sinkpad,
-                    "Draining from {} until manual split",
-                    chunk_start_pts,
-                );
-            }
-
-            while let Some(gop) = stream.queued_gops.back() {
-                gst::trace!(
-                    CAT,
-                    obj = stream.sinkpad,
-                    "Current GOP start {} end {} (final {})",
-                    gop.start_pts,
-                    gop.end_pts,
-                    gop.final_end_pts || stream.is_eos() || stream.caps_or_tag_change()
-                );
-
-                let split_index = gop
-                    .buffers
-                    .iter()
-                    .enumerate()
-                    .find(|(_, buffer)| !buffer.split_now.is_empty())
-                    .map(|(split_idx, _)| split_idx);
-
-                // If no split-now in this GOP then the whole GOP has to be included,
-                // otherwise we split the GOP before the index.
-
-                if let Some(split_index) = split_index {
-                    let gop = stream.queued_gops.back_mut().unwrap();
-
-                    // On the first buffer of the GOP, so we just stop at this point.
-                    if split_index == 0 {
-                        gst::trace!(CAT, obj = stream.sinkpad, "Keeping whole GOP");
-
-                        // Remove the first split-now event
-                        gop.buffers[split_index].split_now.remove(0);
-                    } else {
-                        let start_pts = gop.start_pts;
-                        let start_dts = gop.start_dts;
-                        let earliest_pts = gop.earliest_pts;
-                        let earliest_pts_position = gop.earliest_pts_position;
-
-                        let mut buffers = mem::take(&mut gop.buffers);
-                        // Contains all buffers from `split_index` to the end
-                        gop.buffers = buffers.split_off(split_index);
-
-                        gop.start_pts = gop.buffers[0].pts;
-                        gop.start_dts = gop.buffers[0].dts;
-                        gop.earliest_pts_position = gop.buffers[0].pts_position;
-                        gop.earliest_pts = gop.buffers[0].pts;
-
-                        // Remove the first split-now event
-                        gop.buffers[0].split_now.remove(0);
-
-                        gst::trace!(
-                            CAT,
-                            obj = stream.sinkpad,
-                            "Splitting GOP and keeping PTS {}",
-                            gop.buffers[0].pts,
-                        );
-
-                        let queue_gop = Gop {
-                            start_pts,
-                            start_dts,
-                            earliest_pts,
-                            final_earliest_pts: true,
-                            end_pts: gop.start_pts,
-                            final_end_pts: true,
-                            end_dts: gop.start_dts,
-                            earliest_pts_position,
-                            buffers,
-                        };
-
-                        gops.push(queue_gop);
-                    }
-
-                    break;
-                } else {
-                    if !gop.final_end_pts && !stream.is_eos() {
-                        gst::warning!(
-                            CAT,
-                            obj = stream.sinkpad,
-                            "Including GOP without final end PTS",
-                        );
-                    }
-
-                    gst::trace!(CAT, obj = stream.sinkpad, "Pushing complete GOP");
-                    gops.push(stream.queued_gops.pop_back().unwrap());
-                }
-            }
-
-            // If nothing is queued anymore then drop the first of the pending split-now
-            // events if present.
-            if stream.queued_gops.is_empty() && !stream.pending_split_now.is_empty() {
-                stream.pending_split_now.remove(0);
-            }
-
-            return Ok(gops);
-        }
-
-        // Otherwise, for the first stream drain as much as necessary and decide the end of this
-        // fragment or chunk, for all other streams drain up to that position.
-        let fragment_end_pts = fragment_end_pts.unwrap();
-
-        let chunk_strategy = get_chunk_strategy(settings);
-
-        if chunk_strategy.is_chunk_mode() {
-            // A late keyframe GOP starting at or after fragment_end_pts belongs to the next
-            // fragment, not the closing one.
-            if fragment_filled
-                && !need_new_header
-                && !stream.delta_frames.intra_only()
-                && stream.queued_gops.back().is_some_and(|gop| {
-                    gop.start_pts >= fragment_end_pts
-                        && !gop.buffers.first().is_some_and(|b| {
-                            b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
-                        })
-                })
-            {
-                gst::trace!(
-                    CAT,
-                    obj = stream.sinkpad,
-                    "Fragment filled and oldest GOP is a keyframe at or after fragment end PTS {}, deferring to next fragment",
-                    fragment_end_pts,
-                );
-                return Ok(gops);
-            }
-
-            let dequeue_end_pts = if let Some(chunk_end_pts) = chunk_end_pts {
-                // Not the first stream
-                chunk_end_pts
-            } else if chunk_strategy.is_keyframe() {
-                stream.queued_gops.back().as_ref().unwrap().end_pts
-            } else if fragment_filled {
-                // Fragment is filled, drain up to fragment_end_pts or the end of the oldest GOP
-                // within this chunk if it crosses fragment_end_pts.
-                let oldest_gop_end_pts = stream.queued_gops.back().unwrap().end_pts;
-                cmp::max(
-                    fragment_end_pts,
-                    cmp::min(
-                        oldest_gop_end_pts,
-                        chunk_start_pts + settings.chunk_duration.unwrap(),
-                    ),
-                )
-            } else {
-                assert!(settings.chunk_duration.is_some());
-                // Fragment is not filled and we either have a full chunk or timeout
-                chunk_start_pts + settings.chunk_duration.unwrap()
-            };
-
-            gst::trace!(
-                CAT,
-                obj = stream.sinkpad,
-                "Draining from {} up to end PTS {} / duration {}",
-                chunk_start_pts,
-                dequeue_end_pts,
-                dequeue_end_pts.saturating_sub(chunk_start_pts),
-            );
-
-            while let Some(gop) = stream.queued_gops.back() {
-                // If this should be the last chunk of a fragment then only drain every
-                // finished GOP until the chunk end PTS. If there is no finished GOP for
-                // this stream (it would be not the first stream then), then drain
-                // everything up to the chunk end PTS.
-                //
-                // If this chunk is not the last chunk of a fragment then simply dequeue
-                // everything up to the chunk end PTS.
-                if fragment_filled {
-                    gst::trace!(
-                        CAT,
-                        obj = stream.sinkpad,
-                        "Fragment filled, current GOP start {} end {} (final {})",
-                        gop.start_pts,
-                        gop.end_pts,
-                        gop.final_end_pts || stream.is_eos() || need_new_header,
-                    );
-
-                    // If we have a final GOP, EOS or caps change then include it as long as
-                    // it's either
-                    //   - ending before the dequeue end PTS
-                    //   - no GOPs were dequeued yet and this is the first stream
-                    //
-                    // The second case would happen if no GOP ends between the last chunk of the
-                    // fragment and the fragment duration.
-                    if (gop.final_end_pts || stream.is_eos() || need_new_header)
-                        && (gop.end_pts <= dequeue_end_pts
-                            || (gops.is_empty() && chunk_end_pts.is_none()))
-                    {
-                        if gop.end_pts <= dequeue_end_pts
-                            || (gops.is_empty()
-                                && chunk_end_pts.is_none()
-                                && gop.buffers.last().is_some_and(|b| b.pts < dequeue_end_pts))
-                        {
-                            // GOP ends within the fragment boundary or all buffers
-                            // are before the boundary, push whole
-                            if !gop.final_end_pts && need_new_header {
-                                stream.pushed_incomplete_gop = true;
-                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing incomplete GOP");
-                            } else {
-                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP");
-                            }
-                            let popped = stream.queued_gops.pop_back().unwrap();
-                            let popped_end_pts = popped.end_pts;
-                            gops.push(popped);
-                            if popped_end_pts >= fragment_end_pts
-                                && !stream.delta_frames.intra_only()
-                            {
-                                break;
-                            }
-                        } else {
-                            // GOP extends past the fragment boundary. Split it at
-                            // the fragment end PTS so only data within the fragment
-                            // is included in this chunk.
-                            let gop = stream.queued_gops.back_mut().unwrap();
-
-                            let start_pts = gop.start_pts;
-                            let start_dts = gop.start_dts;
-                            let earliest_pts = gop.earliest_pts;
-                            let earliest_pts_position = gop.earliest_pts_position;
-
-                            let mut split_index = None;
-                            for (idx, buffer) in gop.buffers.iter().enumerate() {
-                                if buffer.pts >= dequeue_end_pts {
-                                    break;
-                                }
-                                split_index = Some(idx);
-                            }
-
-                            let split_index = match split_index {
-                                Some(split_index) => split_index,
-                                None => {
-                                    gst::trace!(
-                                        CAT,
-                                        obj = stream.sinkpad,
-                                        "First buffer of GOP at or after fragment end",
-                                    );
-                                    break;
-                                }
-                            };
-
-                            let mut buffers = mem::take(&mut gop.buffers);
-                            gop.buffers = buffers.split_off(split_index + 1);
-
-                            gop.start_pts = gop.buffers[0].pts;
-                            gop.start_dts = gop.buffers[0].dts;
-                            let earliest = gop.buffers.iter().min_by_key(|b| b.pts).unwrap();
-                            gop.earliest_pts = earliest.pts;
-                            gop.earliest_pts_position = earliest.pts_position;
-
-                            gst::trace!(
-                                CAT,
-                                obj = stream.sinkpad,
-                                "Splitting GOP and keeping PTS {}",
-                                gop.earliest_pts,
-                            );
-
-                            let queue_gop = Gop {
-                                start_pts,
-                                start_dts,
-                                earliest_pts,
-                                final_earliest_pts: true,
-                                end_pts: gop.earliest_pts,
-                                final_end_pts: true,
-                                end_dts: gop.start_dts,
-                                earliest_pts_position,
-                                buffers,
-                            };
-
-                            gops.push(queue_gop);
-                        }
-                        continue;
-                    }
-                    if !gops.is_empty() {
-                        break;
-                    }
-
-                    // Otherwise if this is the first stream, no full GOP is queued and the first
-                    // GOP is starting inside this fragment then we need to wait for more data.
-                    //
-                    // If this is not the first stream then take an incomplete GOP.
-                    if gop.start_pts >= dequeue_end_pts
-                        || (!gop.final_earliest_pts && !stream.is_eos() && !need_new_header)
-                    {
-                        gst::trace!(CAT, obj = stream.sinkpad, "GOP starts after fragment end",);
-                        break;
-                    } else if chunk_end_pts.is_none() {
-                        gst::info!(
-                            CAT,
-                            obj = stream.sinkpad,
-                            "Don't have a full GOP at the end of a fragment for the first stream"
-                        );
-                        return Err(gst_base::AGGREGATOR_FLOW_NEED_DATA);
-                    } else if !need_new_header
-                        && !stream.delta_frames.intra_only()
-                        && !gop.buffers.first().is_some_and(|b| {
-                            b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
-                        })
-                    {
-                        gst::trace!(
-                            CAT,
-                            obj = stream.sinkpad,
-                            "Deferring incomplete follower keyframe GOP to next fragment"
-                        );
-                        break;
-                    } else {
-                        gst::info!(CAT, obj = stream.sinkpad, "Including incomplete GOP");
-                    }
-                } else {
-                    gst::trace!(
-                        CAT,
-                        obj = stream.sinkpad,
-                        "Chunk filled, current GOP start {} end {} (final {})",
-                        gop.start_pts,
-                        gop.end_pts,
-                        gop.final_end_pts || stream.is_eos() || need_new_header
-                    );
-                }
-
-                if gop.end_pts <= dequeue_end_pts
-                    && (gop.final_end_pts || stream.is_eos() || need_new_header)
-                {
-                    if !gop.final_end_pts && !stream.is_eos() && need_new_header {
-                        stream.pushed_incomplete_gop = true;
-                        gst::trace!(CAT, obj = stream.sinkpad, "Pushing incomplete GOP");
-                    } else {
-                        gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
-                    }
-                    let popped = stream.queued_gops.pop_back().unwrap();
-                    let popped_end_pts = popped.end_pts;
-                    gops.push(popped);
-                    if popped_end_pts >= fragment_end_pts && !stream.delta_frames.intra_only() {
-                        break;
-                    }
-                } else if gop.earliest_pts >= dequeue_end_pts
-                    || (!gop.final_earliest_pts && !stream.is_eos() && !need_new_header)
-                {
-                    gst::trace!(CAT, obj = stream.sinkpad, "GOP starts after chunk end",);
-                    break;
-                } else {
-                    let stream_is_eos = stream.is_eos();
-                    let gop = stream.queued_gops.back_mut().unwrap();
-
-                    let start_pts = gop.start_pts;
-                    let start_dts = gop.start_dts;
-                    let earliest_pts = gop.earliest_pts;
-                    let earliest_pts_position = gop.earliest_pts_position;
-
-                    let mut split_index = None;
-
-                    for (idx, buffer) in gop.buffers.iter().enumerate() {
-                        if buffer.pts < dequeue_end_pts {
-                            split_index = Some(idx);
-                        } else if split_index.is_some() {
-                            break;
-                        }
-                    }
-                    let split_index = match split_index {
-                        Some(split_index) => split_index,
-                        None => {
-                            // We have B frames and the first buffer of this GOP is too far
-                            // in the future.
-                            gst::trace!(
-                                CAT,
-                                obj = stream.sinkpad,
-                                "First buffer of GOP too far in the future",
-                            );
-                            break;
-                        }
-                    };
-
-                    // The last buffer of the GOP starts before the chunk end but ends
-                    // after the end. We still take it here and remove the whole GOP.
-                    if split_index == gop.buffers.len() - 1 {
-                        if gop.final_end_pts || stream_is_eos || need_new_header {
-                            if !gop.final_end_pts && !stream_is_eos && need_new_header {
-                                stream.pushed_incomplete_gop = true;
-                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing incomplete GOP");
-                            } else {
-                                gst::trace!(CAT, obj = stream.sinkpad, "Pushing whole GOP",);
-                            }
-                            gops.push(stream.queued_gops.pop_back().unwrap());
-                        } else {
-                            gst::trace!(
-                                CAT,
-                                obj = stream.sinkpad,
-                                "Can't push whole GOP as it's not final yet",
-                            );
-                        }
-                        break;
-                    }
-
-                    let mut buffers = mem::take(&mut gop.buffers);
-                    // Contains all buffers from `split_index + 1` to the end
-                    gop.buffers = buffers.split_off(split_index + 1);
-
-                    gop.start_pts = gop.buffers[0].pts;
-                    gop.start_dts = gop.buffers[0].dts;
-                    let earliest = gop.buffers.iter().min_by_key(|b| b.pts).unwrap();
-                    gop.earliest_pts = earliest.pts;
-                    gop.earliest_pts_position = earliest.pts_position;
-
-                    gst::trace!(
-                        CAT,
-                        obj = stream.sinkpad,
-                        "Splitting GOP and keeping PTS {}",
-                        gop.earliest_pts,
-                    );
-
-                    let queue_gop = Gop {
-                        start_pts,
-                        start_dts,
-                        earliest_pts,
-                        final_earliest_pts: true,
-                        end_pts: gop.earliest_pts,
-                        final_end_pts: true,
-                        end_dts: gop.start_dts,
-                        earliest_pts_position,
-                        buffers,
-                    };
-
-                    gops.push(queue_gop);
-                    break;
-                }
-            }
-
-            if check_fragment_start
-                && let Some(first_buffer) = gops.first().and_then(|gop| gop.buffers.first())
-                && first_buffer
-                    .buffer
-                    .flags()
-                    .contains(gst::BufferFlags::DELTA_UNIT)
-            {
-                gst::error!(
-                    CAT,
-                    obj = stream.sinkpad,
-                    "First buffer of a new fragment is not a keyframe"
-                );
-            }
-        } else {
-            // Non-chunk mode
-
-            let dequeue_end_pts = if let Some(chunk_end_pts) = chunk_end_pts {
-                // Not the first stream
-                chunk_end_pts
-            } else {
-                fragment_end_pts
-            };
-
-            gst::trace!(
-                CAT,
-                obj = stream.sinkpad,
-                "Draining from {} up to end PTS {} / duration {}",
-                chunk_start_pts,
-                dequeue_end_pts,
-                dequeue_end_pts.saturating_sub(chunk_start_pts),
-            );
-
-            while let Some(gop) = stream.queued_gops.back() {
-                gst::trace!(
-                    CAT,
-                    obj = stream.sinkpad,
-                    "Current GOP start {} end {} (final {})",
-                    gop.start_pts,
-                    gop.end_pts,
-                    gop.final_end_pts || stream.is_eos() || stream.caps_or_tag_change()
-                );
-
-                let end_pts = gop.end_pts;
-                // If this GOP is not complete then we can't pop it yet unless the pad is EOS
-                // or we had a caps change and no buffers from this stream in the fragment yet.
-                //
-                // If there was no complete GOP at all yet then it might be bigger than the
-                // fragment duration. In this case we might not be able to handle the latency
-                // requirements in a live pipeline.
-                if !gop.final_end_pts && !stream.is_eos() {
-                    gst::trace!(
-                        CAT,
-                        obj = stream.sinkpad,
-                        "Not including GOP without final end PTS",
-                    );
-
-                    // Still take the partial GOP if we did not yet
-                    // had a full GOP but a caps change on some stream
-                    // or if this stream has the caps change.
-                    if !stream.pushed_incomplete_gop
-                        && ((gops.is_empty() && need_new_header) || stream.caps_or_tag_change())
-                    {
-                        gst::trace!(
-                            CAT,
-                            obj = stream.sinkpad,
-                            "Pushing partial GOP due to caps change",
-                        );
-                        stream.pushed_incomplete_gop = true;
-                        gops.push(stream.queued_gops.pop_back().unwrap());
-                    }
-
-                    break;
-                }
-
-                // If this GOP starts after the fragment end then don't dequeue it yet unless this is
-                // the first stream and no GOPs were dequeued at all yet. This would mean that the
-                // GOP is bigger than the fragment duration.
-                if !drain_all
-                    && end_pts > dequeue_end_pts
-                    && (chunk_end_pts.is_some() || !gops.is_empty())
-                {
-                    gst::trace!(CAT, obj = stream.sinkpad, "Not including GOP yet",);
-                    break;
-                }
-
-                gst::trace!(CAT, obj = stream.sinkpad, "Pushing complete GOP");
-                gops.push(stream.queued_gops.pop_back().unwrap());
-            }
-        }
-
-        Ok(gops)
     }
 
     /// Flatten all GOPs, remove any gaps and calculate durations.
@@ -3023,203 +2540,122 @@ impl FMP4Mux {
 
         let mut min_earliest_pts_position = None;
         let mut min_start_dts_position = None;
-        let mut chunk_end_pts = None;
 
         let fragment_start_pts = state.fragment_start_pts.unwrap();
         let fragment_end_pts = state.fragment_end_pts;
         let chunk_start_pts = state.chunk_start_pts.unwrap();
         let fragment_start = fragment_start_pts == chunk_start_pts;
-        let chunk_mode = get_chunk_strategy(settings).is_chunk_mode();
+        let policy = settings_to_policy(settings);
 
-        let fragment_filled = if settings.manual_split {
-            // In manual-split mode we simply have to look at the first filled stream to
-            // decide whether we output a full fragment or just a chunk now.
-
-            state.streams.iter().any(|s| s.fragment_filled)
-        } else {
-            let fragment_end_pts = fragment_end_pts.unwrap();
-
-            // In fragment mode, each chunk is a full fragment. Otherwise, in chunk mode,
-            // this fragment is filled if it is filled for the first non-EOS (or first, at EOS)
-            // stream that has a GOP inside this chunk
-            let ref_stream_idx = if chunk_mode {
-                state
-                    .streams
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| {
-                        (!s.is_eos() || !s.queued_gops.is_empty() || all_eos)
-                            && s.queued_gops.back().is_some_and(|gop| {
-                                gop.start_pts <= fragment_end_pts
-                                // In chunk mode we might've drained a partial GOP as a chunk after
-                                // the fragment end if the keyframe came too late. The GOP now
-                                // starts with a non-keyframe after the fragment end but is part of
-                                // the fragment: the fragment is extended after the end. Allow this
-                                // situation here.
-                                || gop.buffers.first().is_some_and(|b| {
-                                    b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
-                                })
-                            })
-                    })
-                    .map(|(idx, _)| idx)
-            } else {
-                None
-            };
-            let mut filled =
-                !chunk_mode || ref_stream_idx.is_some_and(|idx| state.streams[idx].fragment_filled);
-
-            // Do not close a chunked fragment while another inter-frame stream still has an
-            // already-partially-emitted open GOP extending past fragment_end_pts.
-            if filled && chunk_mode && !state.need_new_header && !all_eos {
-                let other_open_delta_gop = state.streams.iter().enumerate().any(|(idx, s)| {
-                    Some(idx) != ref_stream_idx
-                        && !s.delta_frames.intra_only()
-                        && s.queued_gops.back().is_some_and(|gop| {
-                            gop.buffers.first().is_some_and(|b| {
-                                b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
-                            }) && (!gop.final_end_pts || gop.end_pts > fragment_end_pts)
-                        })
-                });
-                if other_open_delta_gop {
-                    filled = false;
-                }
-            }
-            filled
+        let mut cursor = planner::CursorState {
+            fragment_start_pts_ns: Some(fragment_start_pts.nseconds()),
+            fragment_end_pts_ns: fragment_end_pts.map(|t| t.nseconds()),
+            chunk_start_pts_ns: Some(chunk_start_pts.nseconds()),
         };
 
-        // In manual-split mode, for each stream exactly as much as requested is dequeued.
-        // The end PTS of the fragment / chunk is decided based on the maximum of all streams.
-        //
-        // Otherwise the first stream decides how much can be dequeued, if anything at all.
-        //
-        // In chunk mode:
-        //   If more than the fragment duration has passed until the latest GOPs earliest PTS then
-        //   the fragment is considered filled and all GOPs until that GOP are drained. The next
-        //   chunk would start a new fragment, and would start with the keyframe at the beginning
-        //   of that latest GOP.
-        //
-        //   Otherwise if more than a chunk duration is currently queued in GOPs of which the
-        //   earliest PTS is known then drain everything up to that position. If nothing can be
-        //   drained at all then advance the timeout by 1s until something can be dequeued.
-        //
-        // Otherwise:
-        //   All complete GOPs (or at EOS everything) up to the fragment duration will be dequeued
-        //   but on timeout in live pipelines it might happen that the first stream does not have a
-        //   complete GOP queued. In that case nothing is dequeued for any of the streams and the
-        //   timeout is advanced by 1s until at least one complete GOP can be dequeued.
-        //
-        // If the first stream is already EOS then the next stream that is not EOS yet will be
-        // taken in its place.
-        gst::info!(
-            CAT,
-            imp = self,
-            "Starting to drain at {} (fragment start {}, fragment end {}, filled {}, chunk start {}, chunk end {})",
-            chunk_start_pts,
-            fragment_start_pts,
-            fragment_end_pts.display(),
-            fragment_filled,
-            chunk_start_pts.display(),
-            settings
-                .chunk_duration
-                .map(|duration| chunk_start_pts + duration)
-                .display(),
-        );
+        // Move production GOP queues into the single-threaded scheduling core (O(1) per GOP,
+        // zero buffer cloning).
+        let mut tracks: Vec<planner::TrackState<GopBuffer>> = state
+            .streams
+            .iter_mut()
+            .map(|s| {
+                let mut t = planner::TrackState::new(
+                    s.delta_frames.intra_only(),
+                    s.delta_frames.requires_dts(),
+                );
+                t.gops = s.queued_gops.drain(..).map(Into::into).collect();
+                t.pending_split_now = s
+                    .pending_split_now
+                    .drain(..)
+                    .map(|ev| {
+                        if ev.chunk {
+                            planner::SplitKind::Chunk
+                        } else {
+                            planner::SplitKind::Fragment
+                        }
+                    })
+                    .collect();
+                t.is_eos = s.is_eos();
+                t.caps_or_tag_change = s.caps_or_tag_change();
+                t.pushed_incomplete_gop = s.pushed_incomplete_gop;
+                planner::refresh_readiness(policy, &mut t, &cursor);
+                t
+            })
+            .collect();
 
-        let mut earlier_streams_empty = true;
-        for idx in 0..state.streams.len() {
-            let drain_all =
-                !chunk_mode && all_eos && earlier_streams_empty && chunk_end_pts.is_some();
-            let gops = match self.drain_buffers_one_stream(
-                settings,
-                &mut state.streams[idx],
-                state.need_new_header,
+        let action = planner::step(
+            &mut tracks,
+            &mut cursor,
+            planner::StepContext {
+                policy,
                 timeout,
                 all_eos,
-                drain_all,
-                fragment_end_pts,
-                chunk_start_pts,
-                chunk_end_pts,
-                // Fragment start checks should only happen if there was no caps/tag change with
-                // incomplete GOP pushed before. This will become active only in case there was an
-                // incomplete GOP pushed before because otherwise the new fragment will not accept
-                // inter-frames before an intra-frame anyway.
-                state.sent_headers && fragment_start,
-                fragment_filled,
-            ) {
-                Ok(gops) => gops,
-                Err(err) => {
-                    for s in &mut state.streams {
-                        s.fragment_filled = false;
-                        s.chunk_filled = false;
-                    }
-                    return Err(err);
-                }
-            };
-            let stream = &mut state.streams[idx];
-            earlier_streams_empty &= stream.queued_gops.is_empty();
-            stream.fragment_filled = false;
-            stream.chunk_filled = false;
+                need_new_header: state.need_new_header,
+            },
+        );
 
-            if settings.manual_split || drain_all {
-                if let Some(last_gop) = gops.last()
-                    && chunk_end_pts.is_none_or(|chunk_end_pts| chunk_end_pts < last_gop.end_pts)
-                {
-                    chunk_end_pts = Some(last_gop.end_pts);
-                }
-            } else if chunk_end_pts.is_none() {
-                let fragment_end_pts = fragment_end_pts.unwrap();
+        // Move remaining production queues and flags back into Stream.
+        for (s, mut t) in state.streams.iter_mut().zip(tracks.into_iter()) {
+            s.queued_gops = t.gops.drain(..).map(Into::into).collect();
+            s.pending_split_now = t
+                .pending_split_now
+                .drain(..)
+                .map(|k| SplitNowEvent {
+                    chunk: k == planner::SplitKind::Chunk,
+                })
+                .collect();
+            s.pushed_incomplete_gop = t.pushed_incomplete_gop;
+            s.fragment_filled = t.fragment_filled;
+            s.chunk_filled = t.chunk_filled;
+            s.late_gop = t.late_gop;
+        }
 
-                // If we don't have a next chunk start PTS then this is the first stream as above.
-                if let Some(last_gop) = gops.last() {
-                    // Dequeued something so let's take the end PTS of the last GOP
-                    chunk_end_pts = Some(last_gop.end_pts);
-                    gst::info!(
-                        CAT,
-                        obj = stream.sinkpad,
-                        "Draining up to PTS {} for this chunk",
-                        last_gop.end_pts,
-                    );
-                } else {
-                    // If nothing was dequeued for the first stream then this is OK if we're at
-                    // EOS or this stream simply has only buffers after this chunk: we just
-                    // consider the next stream as first stream then.
-                    let stream_after_chunk = stream.queued_gops.back().is_some_and(|gop| {
-                        gop.start_pts
-                            >= if fragment_filled {
-                                fragment_end_pts
-                            } else if settings.chunk_mode == ChunkMode::Keyframe {
-                                // Stream after chunk can never be true here
-                                chunk_start_pts + (gop.end_pts - gop.start_pts)
-                            } else {
-                                chunk_start_pts + settings.chunk_duration.unwrap()
-                            }
-                    });
-                    if stream.is_eos()
-                        || stream_after_chunk
-                        || (state.need_new_header && stream.queued_gops.is_empty())
-                    {
-                        // This is handled below generally if nothing was dequeued
-                    } else {
-                        if settings.chunk_duration.is_some() {
-                            gst::debug!(
-                                CAT,
-                                obj = stream.sinkpad,
-                                "Don't have anything to drain for the first stream on timeout in a live pipeline",
-                            );
-                        } else {
-                            gst::warning!(
-                                CAT,
-                                obj = stream.sinkpad,
-                                "Don't have a complete GOP for the first stream on timeout in a live pipeline",
-                            );
-                        }
-
-                        // In this case we advance the timeout by 1s and hope that things are
-                        // better then.
-                        return Err(gst_base::AGGREGATOR_FLOW_NEED_DATA);
-                    }
-                }
+        let (drained_per_track, chunk_end_pts, fragment_filled, fragment_start) = match action {
+            planner::StepAction::NeedMoreData => {
+                return Err(gst_base::AGGREGATOR_FLOW_NEED_DATA);
             }
+            planner::StepAction::Idle => {
+                return Ok((
+                    drained_streams,
+                    min_earliest_pts_position,
+                    min_start_dts_position,
+                    Some(chunk_start_pts),
+                    None,
+                    false,
+                    fragment_start,
+                ));
+            }
+            planner::StepAction::AdvanceWithoutMedia {
+                next_chunk_start_pts_ns,
+                start_new_fragment,
+            } => {
+                return Ok((
+                    drained_streams,
+                    min_earliest_pts_position,
+                    min_start_dts_position,
+                    Some(chunk_start_pts),
+                    next_chunk_start_pts_ns.map(gst::ClockTime::from_nseconds),
+                    start_new_fragment,
+                    fragment_start,
+                ));
+            }
+            planner::StepAction::Emit {
+                drained,
+                chunk_end_pts_ns,
+                fragment_start,
+                fragment_filled,
+                ..
+            } => (
+                drained,
+                Some(gst::ClockTime::from_nseconds(chunk_end_pts_ns)),
+                fragment_filled,
+                fragment_start,
+            ),
+        };
+
+        for (idx, gops) in drained_per_track.into_iter().enumerate() {
+            let gops: Vec<Gop> = gops.into_iter().map(Into::into).collect();
+            let stream = &mut state.streams[idx];
 
             let trak_timescale = stream.sinkpad.imp().state.lock().unwrap().trak_timescale;
             if gops.is_empty() {
@@ -3619,7 +3055,8 @@ impl FMP4Mux {
             });
 
             let advanced = if let Some(next_pts) = next_pts
-                && next_pts > chunk_start_pts.unwrap()
+                && (next_pts > chunk_start_pts.unwrap()
+                    || (next_pts == chunk_start_pts.unwrap() && !fragment_start && fragment_filled))
             {
                 let start_new_fragment = fragment_filled
                     || state.need_new_header
