@@ -2192,16 +2192,16 @@ impl FMP4Mux {
 
         // In manual-split mode, drain everything until the split-now event as requested.
         if settings.manual_split {
-            if timeout && !stream.fragment_filled && !stream.chunk_filled && !all_eos {
-                gst::warning!(
-                    CAT,
-                    obj = stream.sinkpad,
-                    "Timeout in manual-split mode ignored",
-                );
+            if !stream.fragment_filled && !stream.chunk_filled && !all_eos && !need_new_header {
+                if timeout {
+                    gst::warning!(
+                        CAT,
+                        obj = stream.sinkpad,
+                        "Timeout in manual-split mode ignored",
+                    );
+                }
                 return Ok(gops);
             }
-
-            assert!(stream.fragment_filled || stream.chunk_filled || all_eos);
 
             if all_eos {
                 gst::trace!(
@@ -2304,13 +2304,9 @@ impl FMP4Mux {
             }
 
             // If nothing is queued anymore then drop the first of the pending split-now
-            // events.
-            if stream.queued_gops.is_empty() {
-                if !stream.pending_split_now.is_empty() {
-                    stream.pending_split_now.remove(0);
-                } else {
-                    assert!(all_eos);
-                }
+            // events if present.
+            if stream.queued_gops.is_empty() && !stream.pending_split_now.is_empty() {
+                stream.pending_split_now.remove(0);
             }
 
             return Ok(gops);
@@ -3428,6 +3424,23 @@ impl FMP4Mux {
             return Ok((None, DrainResult::Done));
         }
 
+        let manual_markers_before = if settings.manual_split {
+            state
+                .streams
+                .iter()
+                .map(|s| {
+                    s.pending_split_now.len()
+                        + s.queued_gops
+                            .iter()
+                            .flat_map(|g| g.buffers.iter())
+                            .map(|b| b.split_now.len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+        } else {
+            0
+        };
+
         // Collect all buffers and their timing information that are to be drained right now.
         let (
             drained_streams,
@@ -3555,9 +3568,25 @@ impl FMP4Mux {
                 false
             };
 
+            let consumed_manual_split = settings.manual_split && {
+                let manual_markers_after = state
+                    .streams
+                    .iter()
+                    .map(|s| {
+                        s.pending_split_now.len()
+                            + s.queued_gops
+                                .iter()
+                                .flat_map(|g| g.buffers.iter())
+                                .map(|b| b.split_now.len())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>();
+                manual_markers_after < manual_markers_before
+            };
+
             return Ok((
                 caps,
-                if chunk_end_pts.is_some() || advanced {
+                if chunk_end_pts.is_some() || advanced || consumed_manual_split {
                     DrainResult::Skipped
                 } else {
                     DrainResult::Done
