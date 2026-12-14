@@ -4504,12 +4504,14 @@ impl ObjectImpl for FMP4Mux {
                 glib::ParamSpecUInt64::builder("fragment-duration")
                     .nick("Fragment Duration")
                     .blurb("Duration for each FMP4 fragment in nanoseconds")
+                    .minimum(1)
                     .default_value(DEFAULT_FRAGMENT_DURATION.nseconds())
                     .mutable_ready()
                     .build(),
                 glib::ParamSpecUInt64::builder("chunk-duration")
                     .nick("Chunk Duration")
                     .blurb("Duration for each FMP4 chunk (default = no chunks)")
+                    .minimum(1)
                     .default_value(u64::MAX)
                     .mutable_ready()
                     .build(),
