@@ -6840,6 +6840,195 @@ fn run_randomized_chunked_fuzz(num_cases: u64, base_seed: u64) {
 }
 
 #[test]
+fn test_manual_double_split_before_eos_emits_all_samples() {
+    init();
+
+    let mux = gst::ElementFactory::make("isofmp4mux")
+        .property("manual-split", true)
+        .build()
+        .unwrap();
+
+    let mut h = gst_check::Harness::with_element(&mux, Some("sink_0"), Some("src"));
+    h.play();
+    h.set_src_caps(
+        gst::Caps::builder("video/x-h264")
+            .field("stream-format", "avc")
+            .field("alignment", "au")
+            .field("width", 1920i32)
+            .field("height", 1080i32)
+            .field("framerate", gst::Fraction::new(10, 1))
+            .field("codec_data", gst::Buffer::from_slice([0u8; 4]))
+            .build(),
+    );
+
+    for i in 0..3u64 {
+        if i == 2 {
+            for _ in 0..2 {
+                h.push_event(
+                    gst::event::CustomDownstream::builder(
+                        gst::Structure::builder("FMP4MuxSplitNow").build(),
+                    )
+                    .build(),
+                );
+            }
+        }
+        let mut buf = gst::Buffer::from_mut_slice(vec![(i + 1) as u8; 16]);
+        {
+            let b = buf.get_mut().unwrap();
+            b.set_pts(gst::ClockTime::from_mseconds(i * 100));
+            b.set_dts(gst::ClockTime::from_mseconds(i * 100));
+            b.set_duration(gst::ClockTime::from_mseconds(100));
+            if i == 1 {
+                b.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+        }
+        assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
+    }
+    assert!(h.push_event(gst::event::Eos::new()));
+    loop {
+        let ev = h.pull_event().unwrap();
+        if ev.type_() == gst::EventType::Eos {
+            break;
+        }
+    }
+
+    let mut payload_ids = Vec::new();
+    while let Some(buf) = h.try_pull() {
+        if !buf.flags().contains(gst::BufferFlags::HEADER) {
+            let map = buf.map_readable().unwrap();
+            payload_ids.push(map[0]);
+        }
+    }
+
+    assert_eq!(
+        payload_ids,
+        vec![1, 2, 3],
+        "double FMP4MuxSplitNow before EOS must still emit trailing I2"
+    );
+}
+
+#[test]
+fn test_chunked_multi_video_different_gops_no_delta_fragment_starts() {
+    init();
+
+    let mux = gst::ElementFactory::make("isofmp4mux")
+        .property("fragment-duration", 2.seconds())
+        .property("chunk-duration", 500.mseconds())
+        .build()
+        .unwrap();
+
+    let mut h_a = gst_check::Harness::with_element(&mux, Some("sink_0"), Some("src"));
+    let mut h_b = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+
+    let caps = gst::Caps::builder("video/x-h264")
+        .field("stream-format", "avc")
+        .field("alignment", "au")
+        .field("width", 1920i32)
+        .field("height", 1080i32)
+        .field("framerate", gst::Fraction::new(10, 1))
+        .field("codec_data", gst::Buffer::from_slice([0u8; 4]))
+        .build();
+    h_a.set_src_caps(caps.clone());
+    h_b.set_src_caps(caps);
+
+    // Track A: 2s GOPs (every 20 frames); Track B: 3s GOPs (every 30 frames).
+    for i in 0..60u64 {
+        let pts = gst::ClockTime::from_mseconds(i * 100);
+        let mut ba = gst::Buffer::from_mut_slice(vec![0xA0, i as u8, 0, 0]);
+        {
+            let b = ba.get_mut().unwrap();
+            b.set_pts(pts);
+            b.set_dts(pts);
+            b.set_duration(100.mseconds());
+            if i % 20 != 0 {
+                b.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+        }
+        assert_eq!(h_a.push(ba), Ok(gst::FlowSuccess::Ok));
+
+        let mut bb = gst::Buffer::from_mut_slice(vec![0xB0, i as u8, 0, 0]);
+        {
+            let b = bb.get_mut().unwrap();
+            b.set_pts(pts);
+            b.set_dts(pts);
+            b.set_duration(100.mseconds());
+            if i % 30 != 0 {
+                b.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+        }
+        assert_eq!(h_b.push(bb), Ok(gst::FlowSuccess::Ok));
+    }
+    assert!(h_a.push_event(gst::event::Eos::new()));
+    assert!(h_b.push_event(gst::event::Eos::new()));
+    loop {
+        let ev = h_a.pull_event().unwrap();
+        if ev.type_() == gst::EventType::Eos {
+            break;
+        }
+    }
+
+    let mut track_a_ids = Vec::new();
+    let mut track_b_ids = Vec::new();
+    let mut at_independent_frag_start = false;
+    let mut seen_a_in_frag = false;
+    let mut seen_b_in_frag = false;
+
+    while let Some(buf) = h_a.try_pull() {
+        let flags = buf.flags();
+        if flags.contains(gst::BufferFlags::HEADER) {
+            if !flags.contains(gst::BufferFlags::DISCONT)
+                && !flags.contains(gst::BufferFlags::DELTA_UNIT)
+            {
+                at_independent_frag_start = true;
+                seen_a_in_frag = false;
+                seen_b_in_frag = false;
+            } else {
+                at_independent_frag_start = false;
+            }
+            continue;
+        }
+        let map = buf.map_readable().unwrap();
+        if map[0] == 0xA0 {
+            let idx = map[1];
+            if at_independent_frag_start && !seen_a_in_frag {
+                assert_eq!(idx % 20, 0, "Track A fragment started on delta frame {idx}");
+                seen_a_in_frag = true;
+            }
+            track_a_ids.push(idx);
+        } else if map[0] == 0xB0 {
+            let idx = map[1];
+            if at_independent_frag_start && !seen_b_in_frag {
+                assert_eq!(idx % 30, 0, "Track B fragment started on delta frame {idx}");
+                seen_b_in_frag = true;
+            }
+            track_b_ids.push(idx);
+        }
+    }
+
+    assert_eq!(track_a_ids, (0..60u8).collect::<Vec<_>>());
+    assert_eq!(track_b_ids, (0..60u8).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_zero_duration_properties_rejected() {
+    init();
+
+    let mux = gst::ElementFactory::make("isofmp4mux").build().unwrap();
+    let frag_pspec = mux
+        .find_property("fragment-duration")
+        .unwrap()
+        .downcast::<gst::glib::ParamSpecUInt64>()
+        .unwrap();
+    let chunk_pspec = mux
+        .find_property("chunk-duration")
+        .unwrap()
+        .downcast::<gst::glib::ParamSpecUInt64>()
+        .unwrap();
+    assert_eq!(frag_pspec.minimum(), 1);
+    assert_eq!(chunk_pspec.minimum(), 1);
+}
+
+#[test]
 fn test_chunked_randomized_invariants_ci() {
     run_randomized_chunked_fuzz(300, 0xC04A_0001);
 }
