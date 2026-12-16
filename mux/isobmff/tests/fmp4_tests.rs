@@ -7426,3 +7426,188 @@ fn test_metamorphic_chunking_invariance_isobmff_timeline() {
         );
     }
 }
+
+#[test]
+fn test_chunked_caps_change_low_fps_open_gop_no_delta_fragment_start() {
+    init();
+
+    let fmp4mux_errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errors_clone = std::sync::Arc::clone(&fmp4mux_errors);
+    let _log_guard =
+        gst::log::add_log_function(move |cat, level, _file, _func, _line, obj, msg| {
+            if level == gst::DebugLevel::Error
+                && cat.name() == "fmp4mux"
+                && obj.is_some_and(|o| format!("{o:?}").contains("low_fps_caps_mux"))
+                && let Some(text) = msg.get()
+            {
+                errors_clone.lock().unwrap().push(text.to_string());
+            }
+        });
+
+    let mux = gst::ElementFactory::make("isofmp4mux")
+        .name("low_fps_caps_mux")
+        .build()
+        .unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+    mux.set_property_from_str("header-update-mode", "caps");
+
+    let mut h_vid = gst_check::Harness::with_element(&mux, Some("sink_0"), Some("src"));
+    let mut h_aud = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+
+    let caps_low = h264_test_caps(6);
+    let caps_high = gst::Caps::builder("video/x-h264")
+        .field("width", 1440i32)
+        .field("height", 1080i32)
+        .field("framerate", gst::Fraction::new(15, 1))
+        .field("stream-format", "avc")
+        .field("alignment", "au")
+        .field("codec_data", gst::Buffer::from_slice([5, 6, 7, 8]))
+        .build();
+
+    h_vid.set_src_caps(caps_low);
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.play();
+    h_aud.play();
+
+    let low_frames = 16u32;
+    let high_frames = 10u32;
+    let total_frames = low_frames + high_frames;
+    let mut keyframe_ids = std::collections::HashSet::new();
+    keyframe_ids.insert(0u32);
+    keyframe_ids.insert(low_frames);
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..low_frames {
+                let pts = (i as u64 * 167).mseconds();
+                assert_eq!(
+                    h_vid.push(make_tagged_video_buf(
+                        i,
+                        pts,
+                        Some(pts),
+                        Some(167.mseconds()),
+                        i == 0,
+                    )),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_vid.set_src_caps(caps_high);
+            let switch_base_ms = low_frames as u64 * 167;
+            for j in 0..high_frames {
+                let id = low_frames + j;
+                let pts = (switch_base_ms + j as u64 * 67).mseconds();
+                assert_eq!(
+                    h_vid.push(make_tagged_video_buf(
+                        id,
+                        pts,
+                        Some(pts),
+                        Some(67.mseconds()),
+                        j == 0,
+                    )),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_vid.push_event(gst::event::Eos::new());
+        });
+        s.spawn(|| {
+            for k in 0u64..160 {
+                let apts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+                let anext = gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+                assert_eq!(
+                    h_aud.push(make_tagged_audio_buf(k as u32, apts, anext - apts)),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_aud.push_event(gst::event::Eos::new());
+        });
+    });
+
+    let out = collect_chunked_output(&mut h_vid);
+    let errors = fmp4mux_errors.lock().unwrap();
+    assert!(
+        errors.is_empty(),
+        "unexpected fmp4mux ERROR logs on low-fps caps switch: {errors:?}"
+    );
+    assert_eq!(out.video_ids, (0..total_frames).collect::<Vec<_>>());
+    for (pts, seq, first_vid) in &out.fragments {
+        if let Some(vid_id) = first_vid {
+            assert!(
+                keyframe_ids.contains(vid_id),
+                "fragment seq={seq} at {pts} started on non-keyframe video id={vid_id}: {:?}",
+                out.fragments
+            );
+        }
+    }
+}
+
+#[test]
+fn test_chunked_audio_caps_change_marks_delta_continuation_header() {
+    init();
+
+    let mut h_vid = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h_vid.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+    mux.set_property_from_str("header-update-mode", "caps");
+
+    let mut h_aud = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+    h_vid.set_src_caps(h264_test_caps(10));
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.play();
+    h_aud.play();
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0u32..15 {
+                let pts = (i as u64 * 100).mseconds();
+                assert_eq!(
+                    h_vid.push(make_tagged_video_buf(
+                        i,
+                        pts,
+                        Some(pts),
+                        Some(100.mseconds()),
+                        i == 0 || i == 10,
+                    )),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_vid.push_event(gst::event::Eos::new());
+        });
+        s.spawn(|| {
+            for k in 0u64..70 {
+                if k == 24 {
+                    h_aud.set_src_caps(aac_test_caps(2));
+                }
+                let apts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+                let anext = gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+                assert_eq!(
+                    h_aud.push(make_tagged_audio_buf(k as u32, apts, anext - apts)),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_aud.push_event(gst::event::Eos::new());
+        });
+    });
+
+    let mut init_headers_seen = 0u32;
+    let mut checked_post_switch_moof = false;
+    while let Some(buf) = h_vid.try_pull() {
+        let map = buf.map_readable().unwrap();
+        let is_header = buf.flags().contains(gst::BufferFlags::HEADER);
+        let is_discont = buf.flags().contains(gst::BufferFlags::DISCONT);
+        if is_header && is_discont && map.len() >= 8 && &map[4..8] == b"ftyp" {
+            init_headers_seen += 1;
+            continue;
+        }
+        if init_headers_seen == 2 && is_header && !checked_post_switch_moof {
+            assert!(
+                buf.flags().contains(gst::BufferFlags::DELTA_UNIT),
+                "fragment header continuing an open video GOP after audio caps change must be marked DELTA_UNIT"
+            );
+            checked_post_switch_moof = true;
+        }
+    }
+    assert_eq!(init_headers_seen, 2);
+    assert!(checked_post_switch_moof);
+}

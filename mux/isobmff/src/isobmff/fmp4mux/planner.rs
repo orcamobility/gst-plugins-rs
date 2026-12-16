@@ -1067,10 +1067,13 @@ pub(crate) fn step<P: SampleLike>(
             && !any_inter_track_mid_gop
             && next_pts.is_some_and(|n| n == chunk_start_pts_ns);
         if advanced || close_empty_fragment || chunk_end_pts_ns.is_some() || consumed_manual {
-            let mut start_new_fragment = fragment_filled
-                || ctx.need_new_header
+            let finish_header_drain =
+                ctx.need_new_header && tracks.iter().all(|t| t.gops.is_empty());
+            let mut start_new_fragment = (fragment_filled && !ctx.need_new_header)
+                || finish_header_drain
                 || fragment_start
                 || (!ctx.policy.is_manual()
+                    && !ctx.need_new_header
                     && next_pts
                         .is_some_and(|n| cursor.fragment_end_pts_ns.is_some_and(|end| n >= end)));
             if !ctx.policy.is_manual() && !ctx.need_new_header && any_inter_track_mid_gop {
@@ -1096,9 +1099,9 @@ pub(crate) fn step<P: SampleLike>(
     {
         fragment_filled = true;
     }
-    if ctx.need_new_header && tracks.iter().all(|t| t.gops.is_empty()) {
-        fragment_filled = true;
-    } else if !ctx.policy.is_manual() && !ctx.need_new_header && any_inter_track_mid_gop {
+    if ctx.need_new_header {
+        fragment_filled = tracks.iter().all(|t| t.gops.is_empty());
+    } else if !ctx.policy.is_manual() && any_inter_track_mid_gop {
         fragment_filled = false;
     }
 
@@ -1545,6 +1548,99 @@ mod tests {
                     "case {case} ({policy:?}) audio conservation"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn planner_header_drain_waits_for_all_tracks_before_closing_fragment() {
+        let policy = Policy::DurationChunk {
+            fragment_duration_ns: 2_000_000_000,
+            chunk_duration_ns: 100_000_000,
+        };
+        let mut tracks = vec![TrackState::new(false, false), TrackState::new(true, false)];
+        let mut cursor = CursorState::default();
+
+        let make_sample = |id: u32, pts_ns: u64, dur_ns: u64, delta: bool| {
+            (
+                TestSample {
+                    id,
+                    pts_ns,
+                    dts_ns: Some(pts_ns as i128),
+                    delta,
+                    gap: false,
+                    splits: Vec::new(),
+                },
+                pts_ns + dur_ns,
+                Some((pts_ns + dur_ns) as i128),
+            )
+        };
+
+        // Video GOP 0: 0..334ms (167ms spacing > 100ms chunk).
+        let (s, ep, ed) = make_sample(0, 0, 167_000_000, false);
+        assert!(enqueue_sample(&mut tracks[0], s, ep, ed));
+        let (s, ep, ed) = make_sample(1, 167_000_000, 167_000_000, true);
+        assert!(enqueue_sample(&mut tracks[0], s, ep, ed));
+        // Audio has two intra GOPs: 0..334ms and 334..600ms (extends past video's chunk_end).
+        let (s, ep, ed) = make_sample(10, 0, 334_000_000, false);
+        assert!(enqueue_sample(&mut tracks[1], s, ep, ed));
+        let (s, ep, ed) = make_sample(11, 334_000_000, 266_000_000, false);
+        assert!(enqueue_sample(&mut tracks[1], s, ep, ed));
+
+        update_cursor(&mut cursor, policy, 0, true);
+        tracks[0].fragment_filled = true;
+
+        let step1 = step(
+            &mut tracks,
+            &mut cursor,
+            StepContext {
+                policy,
+                need_new_header: true,
+                all_eos: false,
+                timeout: false,
+            },
+        );
+        match step1 {
+            StepAction::Emit {
+                drained,
+                chunk_end_pts_ns,
+                fragment_start,
+                fragment_filled,
+            } => {
+                assert!(fragment_start);
+                assert_eq!(drained[0].len(), 1);
+                assert_eq!(drained[0][0].buffers.len(), 2);
+                assert!(
+                    !fragment_filled,
+                    "intermediate header-drain chunk must not close fragment while track 1 still has old-epoch GOPs"
+                );
+                update_cursor(&mut cursor, policy, chunk_end_pts_ns, fragment_filled);
+            }
+            other => panic!("expected Emit, got {other:?}"),
+        }
+
+        let step2 = step(
+            &mut tracks,
+            &mut cursor,
+            StepContext {
+                policy,
+                need_new_header: true,
+                all_eos: false,
+                timeout: false,
+            },
+        );
+        match step2 {
+            StepAction::Emit {
+                fragment_start,
+                fragment_filled,
+                ..
+            } => {
+                assert!(!fragment_start);
+                assert!(
+                    fragment_filled,
+                    "final header-drain chunk must close fragment once all tracks are empty"
+                );
+            }
+            other => panic!("expected Emit, got {other:?}"),
         }
     }
 }

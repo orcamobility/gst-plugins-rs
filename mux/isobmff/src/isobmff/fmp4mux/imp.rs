@@ -3058,10 +3058,13 @@ impl FMP4Mux {
                 && (next_pts > chunk_start_pts.unwrap()
                     || (next_pts == chunk_start_pts.unwrap() && !fragment_start && fragment_filled))
             {
-                let start_new_fragment = fragment_filled
-                    || state.need_new_header
+                let finish_header_drain =
+                    state.need_new_header && state.streams.iter().all(|s| s.queued_gops.is_empty());
+                let start_new_fragment = (fragment_filled && !state.need_new_header)
+                    || finish_header_drain
                     || fragment_start
                     || (!settings.manual_split
+                        && !state.need_new_header
                         && state.fragment_end_pts.is_some_and(|end| next_pts >= end));
 
                 if start_new_fragment {
@@ -3208,14 +3211,18 @@ impl FMP4Mux {
             })?;
 
         let fragment_starts_with_delta = !settings.manual_split
-            && state.streams.iter().enumerate().any(|(idx, s)| {
-                !s.delta_frames.intra_only()
-                    && s.pushed_incomplete_gop
-                    && interleaved_buffers
+            && fragment_start
+            && state
+                .streams
+                .iter()
+                .enumerate()
+                .find(|(_, s)| !s.delta_frames.intra_only())
+                .is_some_and(|(idx, _)| {
+                    interleaved_buffers
                         .iter()
                         .find(|b| b.idx == idx)
                         .is_some_and(|b| b.buffer.flags().contains(gst::BufferFlags::DELTA_UNIT))
-            });
+                });
 
         {
             let buffer = fmp4_fragment_header.get_mut().unwrap();
@@ -3321,7 +3328,7 @@ impl FMP4Mux {
         // GOPs have finished draining so intermediate chunks do not become delta-start fragments.
         let finish_header_drain =
             state.need_new_header && state.streams.iter().all(|s| s.queued_gops.is_empty());
-        if fragment_filled || finish_header_drain {
+        if (fragment_filled && !state.need_new_header) || finish_header_drain {
             state.fragment_start_pts = Some(chunk_end_pts);
             self.calculate_fragment_end_pts(settings, state);
             gst::info!(
