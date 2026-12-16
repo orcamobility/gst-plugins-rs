@@ -7038,3 +7038,576 @@ fn test_chunked_randomized_invariants_ci() {
 fn test_chunked_randomized_invariants_soak_10k() {
     run_randomized_chunked_fuzz(10_000, 0xC04A_BEEF);
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WireSample {
+    decode_tick: u64,
+    composition_tick: i64,
+    duration_ticks: u64,
+    size: u32,
+}
+
+#[derive(Debug)]
+struct WireOracleResult {
+    per_track_samples: std::collections::BTreeMap<u32, Vec<WireSample>>,
+    trun_versions: std::collections::BTreeMap<u32, Vec<u8>>,
+    tfdt_discontinuities: usize,
+    moof_count: usize,
+}
+
+fn parse_isobmff_wire_oracle(bytes: &[u8]) -> WireOracleResult {
+    let mut per_track_samples: std::collections::BTreeMap<u32, Vec<WireSample>> =
+        std::collections::BTreeMap::new();
+    let mut trun_versions: std::collections::BTreeMap<u32, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut expected_tfdt: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    let mut tfdt_discontinuities = 0usize;
+    let mut moof_count = 0usize;
+
+    let read_u32 = |b: &[u8], off: usize| -> u32 {
+        u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    };
+    let read_i32 = |b: &[u8], off: usize| -> i32 {
+        i32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    };
+    let read_u64 = |b: &[u8], off: usize| -> u64 {
+        u64::from_be_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+            b[off + 4],
+            b[off + 5],
+            b[off + 6],
+            b[off + 7],
+        ])
+    };
+
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let size32 = read_u32(bytes, pos) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let (hdr_len, box_len) = if size32 == 1 {
+            (16, read_u64(bytes, pos + 8) as usize)
+        } else if size32 == 0 {
+            (8, bytes.len() - pos)
+        } else {
+            (8, size32)
+        };
+        assert!(
+            box_len >= hdr_len && pos + box_len <= bytes.len(),
+            "Invalid top-level box {:?} size {} at {}",
+            std::str::from_utf8(kind),
+            box_len,
+            pos
+        );
+        let payload = &bytes[pos + hdr_len..pos + box_len];
+
+        if kind == b"moof" {
+            moof_count += 1;
+            let mut mpos = 0usize;
+            while mpos + 8 <= payload.len() {
+                let msize = read_u32(payload, mpos) as usize;
+                let mkind = &payload[mpos + 4..mpos + 8];
+                let mbody = &payload[mpos + 8..mpos + msize];
+                if mkind == b"traf" {
+                    let mut track_id = 0u32;
+                    let mut default_dur = 0u32;
+                    let mut default_size = 0u32;
+                    let mut cur_decode: Option<u64> = None;
+
+                    let mut tpos = 0usize;
+                    while tpos + 8 <= mbody.len() {
+                        let tsize = read_u32(mbody, tpos) as usize;
+                        let tkind = &mbody[tpos + 4..tpos + 8];
+                        let tbody = &mbody[tpos + 8..tpos + tsize];
+                        match tkind {
+                            b"tfhd" => {
+                                let flags = read_u32(tbody, 0) & 0x00ff_ffff;
+                                track_id = read_u32(tbody, 4);
+                                let mut f = 8usize;
+                                if flags & 0x000001 != 0 {
+                                    f += 8;
+                                }
+                                if flags & 0x000002 != 0 {
+                                    f += 4;
+                                }
+                                if flags & 0x000008 != 0 {
+                                    default_dur = read_u32(tbody, f);
+                                    f += 4;
+                                }
+                                if flags & 0x000010 != 0 {
+                                    default_size = read_u32(tbody, f);
+                                }
+                            }
+                            b"tfdt" => {
+                                let version = tbody[0];
+                                let base_decode = if version == 1 {
+                                    read_u64(tbody, 4)
+                                } else {
+                                    read_u32(tbody, 4) as u64
+                                };
+                                if let Some(&exp) = expected_tfdt.get(&track_id)
+                                    && exp != base_decode
+                                {
+                                    tfdt_discontinuities += 1;
+                                }
+                                cur_decode = Some(base_decode);
+                            }
+                            b"trun" => {
+                                let version = tbody[0];
+                                let flags = read_u32(tbody, 0) & 0x00ff_ffff;
+                                let sample_count = read_u32(tbody, 4) as usize;
+                                let mut f = 8usize;
+                                if flags & 0x000001 != 0 {
+                                    let _data_offset = read_i32(tbody, f);
+                                    f += 4;
+                                }
+                                if flags & 0x000004 != 0 {
+                                    f += 4;
+                                }
+                                trun_versions.entry(track_id).or_default().push(version);
+                                let decode = cur_decode.as_mut().expect("tfdt before trun");
+                                let samples = per_track_samples.entry(track_id).or_default();
+                                for _ in 0..sample_count {
+                                    let dur = if flags & 0x000100 != 0 {
+                                        let v = read_u32(tbody, f);
+                                        f += 4;
+                                        v
+                                    } else {
+                                        default_dur
+                                    };
+                                    let size = if flags & 0x000200 != 0 {
+                                        let v = read_u32(tbody, f);
+                                        f += 4;
+                                        v
+                                    } else {
+                                        default_size
+                                    };
+                                    if flags & 0x000400 != 0 {
+                                        f += 4;
+                                    }
+                                    let cts: i64 = if flags & 0x000800 != 0 {
+                                        let v = if version == 1 {
+                                            read_i32(tbody, f) as i64
+                                        } else {
+                                            read_u32(tbody, f) as i64
+                                        };
+                                        f += 4;
+                                        v
+                                    } else {
+                                        0
+                                    };
+                                    samples.push(WireSample {
+                                        decode_tick: *decode,
+                                        composition_tick: *decode as i64 + cts,
+                                        duration_ticks: dur as u64,
+                                        size,
+                                    });
+                                    *decode += dur as u64;
+                                }
+                                expected_tfdt.insert(track_id, *decode);
+                            }
+                            _ => {}
+                        }
+                        tpos += tsize;
+                    }
+                }
+                mpos += msize;
+            }
+        }
+        pos += box_len;
+    }
+
+    WireOracleResult {
+        per_track_samples,
+        trun_versions,
+        tfdt_discontinuities,
+        moof_count,
+    }
+}
+
+fn mux_h264_aac_stream(
+    element_name: &str,
+    with_audio: bool,
+    with_bframes: bool,
+    fragment_duration: gst::ClockTime,
+    chunk_duration: Option<gst::ClockTime>,
+) -> Vec<u8> {
+    let video_pad = if element_name == "cmafmux" {
+        "sink"
+    } else {
+        "sink_0"
+    };
+    let mut h_video = gst_check::Harness::with_padnames(element_name, Some(video_pad), Some("src"));
+    let mux = h_video.element().unwrap();
+    mux.set_property("fragment-duration", fragment_duration);
+    if let Some(cd) = chunk_duration {
+        mux.set_property("chunk-duration", cd);
+    }
+
+    let video_caps = gst::Caps::builder("video/x-h264")
+        .field("stream-format", "avc")
+        .field("alignment", "au")
+        .field("width", 320i32)
+        .field("height", 240i32)
+        .field("framerate", gst::Fraction::new(30, 1))
+        .field(
+            "codec_data",
+            gst::Buffer::from_mut_slice(vec![
+                0x01, 0x64, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1e, 0x01, 0x00,
+                0x04, 0x68, 0xeb, 0xe3, 0xcb,
+            ]),
+        )
+        .build();
+    h_video.set_src_caps(video_caps);
+
+    let mut h_audio = if with_audio {
+        let mut h = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+        let audio_caps = gst::Caps::builder("audio/mpeg")
+            .field("mpegversion", 4i32)
+            .field("stream-format", "raw")
+            .field("rate", 48000i32)
+            .field("channels", 2i32)
+            .field("codec_data", gst::Buffer::from_mut_slice(vec![0x11, 0x90]))
+            .build();
+        h.set_src_caps(audio_caps);
+        Some(h)
+    } else {
+        None
+    };
+
+    h_video.play();
+    if let Some(ref mut h) = h_audio {
+        h.play();
+    }
+
+    // 180 video frames at 30fps (6.0s), GOP length 63 (2.1s, misaligned with 2.0s fragments).
+    // When with_bframes is true, use I-P-B-B-P-B-B display reordering.
+    let total_video = 180u64;
+    let total_audio = 281u64; // ~6.0s at 1024/48000s (21.333333...ms per frame)
+    let mut v_idx = 0u64;
+    let mut a_idx = 0u64;
+
+    while v_idx < total_video || (with_audio && a_idx < total_audio) {
+        let next_v_ns = v_idx * 1_000_000_000 / 30;
+        let next_a_ns = a_idx * 1024 * 1_000_000_000 / 48000;
+        if v_idx < total_video && (!with_audio || a_idx >= total_audio || next_v_ns <= next_a_ns) {
+            let dts_ns = next_v_ns;
+            let pts_idx = if with_bframes {
+                let gop_pos = v_idx % 63;
+                let gop_base = v_idx - gop_pos;
+                if gop_pos == 0 {
+                    v_idx
+                } else if gop_pos % 3 == 1 && v_idx + 2 < total_video && gop_pos + 2 < 63 {
+                    gop_base + gop_pos + 2
+                } else if gop_pos % 3 == 2 || gop_pos % 3 == 0 {
+                    v_idx - 1
+                } else {
+                    v_idx
+                }
+            } else {
+                v_idx
+            };
+            let pts_ns = pts_idx * 1_000_000_000 / 30;
+            let dur_ns = ((v_idx + 1) * 1_000_000_000 / 30) - next_v_ns;
+            let mut buf =
+                gst::Buffer::from_mut_slice(vec![(v_idx & 0xff) as u8; 16 + (v_idx as usize % 7)]);
+            {
+                let b = buf.get_mut().unwrap();
+                b.set_pts(gst::ClockTime::from_nseconds(pts_ns));
+                b.set_dts(gst::ClockTime::from_nseconds(dts_ns));
+                b.set_duration(gst::ClockTime::from_nseconds(dur_ns));
+                if v_idx % 63 != 0 {
+                    b.set_flags(gst::BufferFlags::DELTA_UNIT);
+                }
+            }
+            assert_eq!(h_video.push(buf), Ok(gst::FlowSuccess::Ok));
+            v_idx += 1;
+        } else if let Some(ref mut h) = h_audio {
+            let pts_ns = next_a_ns;
+            let dur_ns = ((a_idx + 1) * 1024 * 1_000_000_000 / 48000) - next_a_ns;
+            let mut buf =
+                gst::Buffer::from_mut_slice(vec![(a_idx & 0xff) as u8; 8 + (a_idx as usize % 5)]);
+            {
+                let b = buf.get_mut().unwrap();
+                b.set_pts(gst::ClockTime::from_nseconds(pts_ns));
+                b.set_duration(gst::ClockTime::from_nseconds(dur_ns));
+            }
+            assert_eq!(h.push(buf), Ok(gst::FlowSuccess::Ok));
+            a_idx += 1;
+        }
+    }
+
+    assert!(h_video.push_event(gst::event::Eos::new()));
+    if let Some(ref mut h) = h_audio {
+        assert!(h.push_event(gst::event::Eos::new()));
+    }
+    loop {
+        let ev = h_video.pull_event().unwrap();
+        if ev.type_() == gst::EventType::Eos {
+            break;
+        }
+    }
+
+    let mut out = Vec::new();
+    while let Some(buf) = h_video.try_pull() {
+        let map = buf.map_readable().unwrap();
+        out.extend_from_slice(map.as_slice());
+    }
+    out
+}
+
+#[test]
+fn test_wire_format_tfdt_continuity_and_cmaf_trun_v1() {
+    init();
+
+    // F1 + F8: 30fps H.264 with B-frames + 48kHz AAC across 200ms chunks must have
+    // zero tfdt discontinuities on both tracks.
+    let bytes = mux_h264_aac_stream("isofmp4mux", true, true, 2.seconds(), Some(200.mseconds()));
+    let oracle = parse_isobmff_wire_oracle(&bytes);
+    assert!(
+        oracle.moof_count > 10,
+        "Expected chunked moofs, got {}",
+        oracle.moof_count
+    );
+    assert_eq!(
+        oracle.tfdt_discontinuities, 0,
+        "Expected zero tfdt discontinuities across chunked H.264+AAC"
+    );
+    assert_eq!(oracle.per_track_samples.get(&1).map(|v| v.len()), Some(180));
+    assert_eq!(oracle.per_track_samples.get(&2).map(|v| v.len()), Some(281));
+
+    // F7: CMAF (cmf2) video tracks must emit trun version 1 even without B-frames.
+    let cmaf_bytes =
+        mux_h264_aac_stream("cmafmux", false, false, 2.seconds(), Some(200.mseconds()));
+    let cmaf_oracle = parse_isobmff_wire_oracle(&cmaf_bytes);
+    assert_eq!(cmaf_oracle.tfdt_discontinuities, 0);
+    let versions = cmaf_oracle
+        .trun_versions
+        .get(&1)
+        .expect("video track truns");
+    assert!(!versions.is_empty());
+    assert!(
+        versions.iter().all(|&v| v == 1),
+        "CMAF video trun boxes must be version 1, got {:?}",
+        versions
+    );
+}
+
+#[test]
+fn test_metamorphic_chunking_invariance_isobmff_timeline() {
+    init();
+
+    let baseline = parse_isobmff_wire_oracle(&mux_h264_aac_stream(
+        "isofmp4mux",
+        true,
+        true,
+        2.seconds(),
+        None,
+    ));
+    assert_eq!(baseline.tfdt_discontinuities, 0);
+
+    for chunk_ms in [100u64, 200, 500] {
+        let chunked = parse_isobmff_wire_oracle(&mux_h264_aac_stream(
+            "isofmp4mux",
+            true,
+            true,
+            2.seconds(),
+            Some(chunk_ms.mseconds()),
+        ));
+        assert_eq!(
+            chunked.tfdt_discontinuities, 0,
+            "chunk_duration={chunk_ms}ms had tfdt discontinuities"
+        );
+        assert_eq!(
+            chunked.per_track_samples, baseline.per_track_samples,
+            "chunk_duration={chunk_ms}ms diverged from non-chunked ISOBMFF timeline"
+        );
+    }
+}
+
+#[test]
+fn test_chunked_caps_change_low_fps_open_gop_no_delta_fragment_start() {
+    init();
+
+    let fmp4mux_errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errors_clone = std::sync::Arc::clone(&fmp4mux_errors);
+    let _log_guard =
+        gst::log::add_log_function(move |cat, level, _file, _func, _line, obj, msg| {
+            if level == gst::DebugLevel::Error
+                && cat.name() == "fmp4mux"
+                && obj.is_some_and(|o| format!("{o:?}").contains("low_fps_caps_mux"))
+                && let Some(text) = msg.get()
+            {
+                errors_clone.lock().unwrap().push(text.to_string());
+            }
+        });
+
+    let mux = gst::ElementFactory::make("isofmp4mux")
+        .name("low_fps_caps_mux")
+        .build()
+        .unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+    mux.set_property_from_str("header-update-mode", "caps");
+
+    let mut h_vid = gst_check::Harness::with_element(&mux, Some("sink_0"), Some("src"));
+    let mut h_aud = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+
+    let caps_low = h264_test_caps(6);
+    let caps_high = gst::Caps::builder("video/x-h264")
+        .field("width", 1440i32)
+        .field("height", 1080i32)
+        .field("framerate", gst::Fraction::new(15, 1))
+        .field("stream-format", "avc")
+        .field("alignment", "au")
+        .field("codec_data", gst::Buffer::from_slice([5, 6, 7, 8]))
+        .build();
+
+    h_vid.set_src_caps(caps_low);
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.play();
+    h_aud.play();
+
+    let low_frames = 16u32;
+    let high_frames = 10u32;
+    let total_frames = low_frames + high_frames;
+    let mut keyframe_ids = std::collections::HashSet::new();
+    keyframe_ids.insert(0u32);
+    keyframe_ids.insert(low_frames);
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..low_frames {
+                let pts = (i as u64 * 167).mseconds();
+                assert_eq!(
+                    h_vid.push(make_tagged_video_buf(
+                        i,
+                        pts,
+                        Some(pts),
+                        Some(167.mseconds()),
+                        i == 0,
+                    )),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_vid.set_src_caps(caps_high);
+            let switch_base_ms = low_frames as u64 * 167;
+            for j in 0..high_frames {
+                let id = low_frames + j;
+                let pts = (switch_base_ms + j as u64 * 67).mseconds();
+                assert_eq!(
+                    h_vid.push(make_tagged_video_buf(
+                        id,
+                        pts,
+                        Some(pts),
+                        Some(67.mseconds()),
+                        j == 0,
+                    )),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_vid.push_event(gst::event::Eos::new());
+        });
+        s.spawn(|| {
+            for k in 0u64..160 {
+                let apts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+                let anext = gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+                assert_eq!(
+                    h_aud.push(make_tagged_audio_buf(k as u32, apts, anext - apts)),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_aud.push_event(gst::event::Eos::new());
+        });
+    });
+
+    let out = collect_chunked_output(&mut h_vid);
+    let errors = fmp4mux_errors.lock().unwrap();
+    assert!(
+        errors.is_empty(),
+        "unexpected fmp4mux ERROR logs on low-fps caps switch: {errors:?}"
+    );
+    assert_eq!(out.video_ids, (0..total_frames).collect::<Vec<_>>());
+    for (pts, seq, first_vid) in &out.fragments {
+        if let Some(vid_id) = first_vid {
+            assert!(
+                keyframe_ids.contains(vid_id),
+                "fragment seq={seq} at {pts} started on non-keyframe video id={vid_id}: {:?}",
+                out.fragments
+            );
+        }
+    }
+}
+
+#[test]
+fn test_chunked_audio_caps_change_marks_delta_continuation_header() {
+    init();
+
+    let mut h_vid = gst_check::Harness::with_padnames("isofmp4mux", Some("sink_0"), Some("src"));
+    let mux = h_vid.element().unwrap();
+    mux.set_property("fragment-duration", 2.seconds());
+    mux.set_property("chunk-duration", 100.mseconds());
+    mux.set_property_from_str("header-update-mode", "caps");
+
+    let mut h_aud = gst_check::Harness::with_element(&mux, Some("sink_1"), None);
+    h_vid.set_src_caps(h264_test_caps(10));
+    h_aud.set_src_caps(aac_test_caps(1));
+    h_vid.play();
+    h_aud.play();
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0u32..15 {
+                let pts = (i as u64 * 100).mseconds();
+                assert_eq!(
+                    h_vid.push(make_tagged_video_buf(
+                        i,
+                        pts,
+                        Some(pts),
+                        Some(100.mseconds()),
+                        i == 0 || i == 10,
+                    )),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_vid.push_event(gst::event::Eos::new());
+        });
+        s.spawn(|| {
+            for k in 0u64..70 {
+                if k == 24 {
+                    h_aud.set_src_caps(aac_test_caps(2));
+                }
+                let apts = gst::ClockTime::from_nseconds(k * 1024 * 1_000_000_000 / 48_000);
+                let anext = gst::ClockTime::from_nseconds((k + 1) * 1024 * 1_000_000_000 / 48_000);
+                assert_eq!(
+                    h_aud.push(make_tagged_audio_buf(k as u32, apts, anext - apts)),
+                    Ok(gst::FlowSuccess::Ok)
+                );
+            }
+            h_aud.push_event(gst::event::Eos::new());
+        });
+    });
+
+    let mut init_headers_seen = 0u32;
+    let mut checked_post_switch_moof = false;
+    while let Some(buf) = h_vid.try_pull() {
+        let map = buf.map_readable().unwrap();
+        let is_header = buf.flags().contains(gst::BufferFlags::HEADER);
+        let is_discont = buf.flags().contains(gst::BufferFlags::DISCONT);
+        if is_header && is_discont && map.len() >= 8 && &map[4..8] == b"ftyp" {
+            init_headers_seen += 1;
+            continue;
+        }
+        if init_headers_seen == 2 && is_header && !checked_post_switch_moof {
+            assert!(
+                buf.flags().contains(gst::BufferFlags::DELTA_UNIT),
+                "fragment header continuing an open video GOP after audio caps change must be marked DELTA_UNIT"
+            );
+            checked_post_switch_moof = true;
+        }
+    }
+    assert_eq!(init_headers_seen, 2);
+    assert!(checked_post_switch_moof);
+}

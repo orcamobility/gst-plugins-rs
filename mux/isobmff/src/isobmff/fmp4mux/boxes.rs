@@ -162,10 +162,11 @@ pub(crate) fn create_fmp4_fragment_header(
         v.extend((size + 16).to_be_bytes());
     }
 
-    let data_offset = v.len() - moof_pos;
+    let data_offset =
+        i32::try_from(v.len() - moof_pos).context("can't calculate track run data offset")?;
     for data_offset_offset in data_offset_offsets {
-        let val = u32::from_be_bytes(v[data_offset_offset..][..4].try_into()?)
-            .checked_add(u32::try_from(data_offset)?)
+        let val = i32::from_be_bytes(v[data_offset_offset..][..4].try_into()?)
+            .checked_add(data_offset)
             .ok_or_else(|| anyhow!("can't calculate track run data offset"))?;
         v[data_offset_offset..][..4].copy_from_slice(&val.to_be_bytes());
     }
@@ -279,7 +280,9 @@ fn analyze_buffers(
         buffer,
         timestamp: _timestamp,
         duration: sample_duration,
+        duration_ticks,
         composition_time_offset,
+        composition_time_offset_ticks,
     } in cfg.buffers.iter().filter(|b| b.idx == idx)
     {
         if size.is_none() {
@@ -289,13 +292,16 @@ fn analyze_buffers(
             tr_flags |= SAMPLE_SIZE_PRESENT;
         }
 
-        let sample_duration = u32::try_from(
-            sample_duration
-                .nseconds()
-                .mul_div_round(timescale as u64, gst::ClockTime::SECOND.nseconds())
-                .context("too big sample duration")?,
-        )
-        .context("too big sample duration")?;
+        let sample_duration = match *duration_ticks {
+            Some(ticks) => ticks,
+            None => u32::try_from(
+                sample_duration
+                    .nseconds()
+                    .mul_div_round(timescale as u64, gst::ClockTime::SECOND.nseconds())
+                    .context("too big sample duration")?,
+            )
+            .context("too big sample duration")?,
+        };
 
         if duration.is_none() {
             duration = Some(sample_duration);
@@ -323,7 +329,15 @@ fn analyze_buffers(
             tr_flags |= SAMPLE_FLAGS_PRESENT;
         }
 
-        if let Some(composition_time_offset) = *composition_time_offset {
+        if let Some(cto_ticks) = *composition_time_offset_ticks {
+            assert!(stream.delta_frames.requires_dts());
+            if cto_ticks != 0 {
+                tr_flags |= SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT;
+            }
+            if cto_ticks < 0 {
+                negative_composition_time_offsets = true;
+            }
+        } else if let Some(composition_time_offset) = *composition_time_offset {
             assert!(stream.delta_frames.requires_dts());
             if composition_time_offset != 0 {
                 tr_flags |= SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT;
@@ -400,13 +414,16 @@ fn write_traf(
         write_tfhd(v, cfg, idx, default_size, default_duration, default_flags)
     })?;
 
-    let large_tfdt = stream
-        .start_time
-        .unwrap()
-        .mul_div_floor(timescale as u64, gst::ClockTime::SECOND.nseconds())
-        .context("base time overflow")?
-        .nseconds()
-        > u32::MAX as u64;
+    let base_time = match stream.base_decode_ticks {
+        Some(ticks) => ticks,
+        None => stream
+            .start_time
+            .unwrap()
+            .mul_div_floor(timescale as u64, gst::ClockTime::SECOND.nseconds())
+            .context("base time overflow")?
+            .nseconds(),
+    };
+    let large_tfdt = base_time > u32::MAX as u64;
     write_full_box(
         v,
         b"tfdt",
@@ -419,24 +436,30 @@ fn write_traf(
         |v| write_tfdt(v, cfg, idx, stream, timescale),
     )?;
 
-    let mut current_data_offset = 0;
+    let mut current_data_offset: i32 = 0;
 
     for run in cfg
         .buffers
         .chunk_by(|a: &Buffer, b: &Buffer| a.idx == b.idx)
     {
         if run[0].idx != idx {
-            // FIXME: What to do with >4GB offsets?
-            current_data_offset = (current_data_offset as u64
-                + run.iter().map(|b| b.buffer.size() as u64).sum::<u64>())
-            .try_into()?;
+            current_data_offset = i32::try_from(
+                current_data_offset as u64
+                    + run.iter().map(|b| b.buffer.size() as u64).sum::<u64>(),
+            )
+            .context("can't calculate track run data offset")?;
             continue;
         }
 
+        let cmaf_video = cfg.variant == crate::isobmff::Variant::CMAF
+            && stream
+                .caps
+                .structure(0)
+                .is_some_and(|s| s.name().starts_with("video/"));
         let data_offset_offset = write_full_box(
             v,
             b"trun",
-            if negative_composition_time_offsets {
+            if negative_composition_time_offsets || cmaf_video {
                 FULL_BOX_VERSION_1
             } else {
                 FULL_BOX_VERSION_0
@@ -456,10 +479,10 @@ fn write_traf(
         )?;
         data_offset_offsets.push(data_offset_offset);
 
-        // FIXME: What to do with >4GB offsets?
-        current_data_offset = (current_data_offset as u64
-            + run.iter().map(|b| b.buffer.size() as u64).sum::<u64>())
-        .try_into()?;
+        current_data_offset = i32::try_from(
+            current_data_offset as u64 + run.iter().map(|b| b.buffer.size() as u64).sum::<u64>(),
+        )
+        .context("can't calculate track run data offset")?;
 
         // Don't include first sample flags in any trun boxes except for the first
         tr_flags &= !FIRST_SAMPLE_FLAGS_PRESENT;
@@ -505,12 +528,15 @@ fn write_tfdt(
     stream: &FragmentHeaderStream,
     timescale: u32,
 ) -> Result<(), Error> {
-    let base_time = stream
-        .start_time
-        .unwrap()
-        .mul_div_floor(timescale as u64, gst::ClockTime::SECOND.nseconds())
-        .context("base time overflow")?
-        .nseconds();
+    let base_time = match stream.base_decode_ticks {
+        Some(ticks) => ticks,
+        None => stream
+            .start_time
+            .unwrap()
+            .mul_div_floor(timescale as u64, gst::ClockTime::SECOND.nseconds())
+            .context("base time overflow")?
+            .nseconds(),
+    };
 
     if base_time > u32::MAX as u64 {
         v.extend(base_time.to_be_bytes());
@@ -563,7 +589,7 @@ fn sample_flags_from_buffer(stream: &FragmentHeaderStream, buffer: &gst::BufferR
 fn write_trun(
     v: &mut Vec<u8>,
     _cfg: &FragmentHeaderConfiguration,
-    current_data_offset: u32,
+    current_data_offset: i32,
     tr_flags: u32,
     timescale: u32,
     stream: &FragmentHeaderStream,
@@ -585,18 +611,23 @@ fn write_trun(
         buffer,
         timestamp: _timestamp,
         duration,
+        duration_ticks,
         composition_time_offset,
+        composition_time_offset_ticks,
     } in buffers.iter()
     {
         if (tr_flags & SAMPLE_DURATION_PRESENT) != 0 {
             // Sample duration
-            let sample_duration = u32::try_from(
-                duration
-                    .nseconds()
-                    .mul_div_round(timescale as u64, gst::ClockTime::SECOND.nseconds())
-                    .context("too big sample duration")?,
-            )
-            .context("too big sample duration")?;
+            let sample_duration = match *duration_ticks {
+                Some(ticks) => ticks,
+                None => u32::try_from(
+                    duration
+                        .nseconds()
+                        .mul_div_round(timescale as u64, gst::ClockTime::SECOND.nseconds())
+                        .context("too big sample duration")?,
+                )
+                .context("too big sample duration")?,
+            };
             v.extend(sample_duration.to_be_bytes());
         }
 
@@ -614,13 +645,16 @@ fn write_trun(
 
         if (tr_flags & SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT) != 0 {
             // Sample composition time offset
-            let composition_time_offset = i32::try_from(
-                composition_time_offset
-                    .unwrap_or(0)
-                    .mul_div_round(timescale as i64, gst::ClockTime::SECOND.nseconds() as i64)
-                    .context("too big composition time offset")?,
-            )
-            .context("too big composition time offset")?;
+            let composition_time_offset = match *composition_time_offset_ticks {
+                Some(ticks) => ticks,
+                None => i32::try_from(
+                    composition_time_offset
+                        .unwrap_or(0)
+                        .mul_div_round(timescale as i64, gst::ClockTime::SECOND.nseconds() as i64)
+                        .context("too big composition time offset")?,
+                )
+                .context("too big composition time offset")?,
+            };
             v.extend(composition_time_offset.to_be_bytes());
         }
     }
@@ -697,6 +731,7 @@ mod tests {
             delta_frames: DeltaFrames::IntraOnly,
             trak_timescale: 48_000,
             start_time: Some(gst::ClockTime::ZERO),
+            base_decode_ticks: None,
             start_ntp_time: Some(start_ntp_time),
         };
         let cfg = FragmentHeaderConfiguration {
